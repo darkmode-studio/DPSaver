@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">DP Saver</string>
+    <string name="listener_service_label">DP Saver Listener</string>
+</resources>
