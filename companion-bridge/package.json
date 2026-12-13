@@ -1,0 +1,15 @@
+{
+  "name": "dpsaver-companion-bridge",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Local Baileys Companion Bridge for fetching full-resolution WhatsApp DPs",
+  "main": "index.mjs",
+  "scripts": {
+    "start": "node index.mjs"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.9",
+    "pino": "^9.5.0",
+    "qrcode-terminal": "^0.12.0"
+  }
+}

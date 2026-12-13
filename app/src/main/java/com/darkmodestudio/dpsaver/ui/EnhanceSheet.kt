@@ -25,6 +25,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Share
@@ -40,6 +41,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,12 +50,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -75,6 +76,9 @@ fun EnhanceDpDialog(
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
+
+    val companionStatus by viewModel.companionStatus.collectAsState()
+    val isFetchingFullRes by viewModel.isFetchingFullRes.collectAsState()
 
     var sourceBitmap by remember(item.id) { mutableStateOf<Bitmap?>(null) }
     var enhancedBitmap by remember(item.id) { mutableStateOf<Bitmap?>(null) }
@@ -147,6 +151,66 @@ fun EnhanceDpDialog(
                     }
                 }
 
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            if (companionStatus.connected) {
+                                viewModel.fetchFullResDp(item.senderName)
+                                onDismiss()
+                            } else {
+                                viewModel.setTab(MainTab.FullRes)
+                                onDismiss()
+                            }
+                        },
+                        enabled = !isFetchingFullRes,
+                        modifier = Modifier.weight(1f).height(42.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = DpColors.SurfaceElevated),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Rounded.CloudDownload, contentDescription = null, tint = DpColors.WhatsAppGreen, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (companionStatus.connected) "Fetch Original DP" else "Link Full-Res",
+                            color = DpColors.WhatsAppGreen,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    val hasSharpStudio = remember {
+                        context.packageManager.getLaunchIntentForPackage("com.sandeep.upscalestudio") != null
+                    }
+                    if (hasSharpStudio) {
+                        Button(
+                            onClick = {
+                                val bmp = enhancedBitmap ?: sourceBitmap ?: return@Button
+                                scope.launch {
+                                    val shareUri: Uri = viewModel.createShareUri(bmp, item.senderName) ?: item.contentUri
+                                    val intent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "image/png"
+                                        setPackage("com.sandeep.upscalestudio")
+                                        putExtra(Intent.EXTRA_STREAM, shareUri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(intent)
+                                }
+                            },
+                            modifier = Modifier.weight(1f).height(42.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = DpColors.SurfaceElevated),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = DpColors.AccentCyan, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Sharp Studio", color = DpColors.AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(12.dp))
 
                 Box(
@@ -175,7 +239,7 @@ fun EnhanceDpDialog(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(14.dp))
 
                 Text("Upscale", color = DpColors.TextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 Spacer(modifier = Modifier.height(6.dp))
@@ -203,7 +267,7 @@ fun EnhanceDpDialog(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
                 EnhanceSlider(
                     label = "Denoise",
@@ -229,7 +293,7 @@ fun EnhanceDpDialog(
                     onValueChange = { config = config.copy(contrast = it) }
                 )
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(14.dp))
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -270,35 +334,6 @@ fun EnhanceDpDialog(
                         Icon(Icons.Rounded.Share, contentDescription = null, tint = DpColors.TextPrimary, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Share", color = DpColors.TextPrimary)
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                val hasSharpStudio = remember {
-                    context.packageManager.getLaunchIntentForPackage("com.sandeep.upscalestudio") != null
-                }
-                if (hasSharpStudio) {
-                    OutlinedButton(
-                        onClick = {
-                            val bmp = enhancedBitmap ?: sourceBitmap ?: return@OutlinedButton
-                            scope.launch {
-                                val shareUri: Uri = viewModel.createShareUri(bmp, item.senderName) ?: item.contentUri
-                                val intent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "image/png"
-                                    setPackage("com.sandeep.upscalestudio")
-                                    putExtra(Intent.EXTRA_STREAM, shareUri)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                context.startActivity(intent)
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth().height(44.dp),
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = DpColors.AccentCyan, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Open in Sharp Studio", color = DpColors.AccentCyan)
                     }
                 }
             }

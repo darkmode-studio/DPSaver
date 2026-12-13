@@ -12,8 +12,11 @@ import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.darkmodestudio.dpsaver.data.CompanionClient
 import com.darkmodestudio.dpsaver.data.DpMediaRepository
 import com.darkmodestudio.dpsaver.data.DpPreferences
+import com.darkmodestudio.dpsaver.model.CompanionContact
+import com.darkmodestudio.dpsaver.model.CompanionStatus
 import com.darkmodestudio.dpsaver.model.SavedDpItem
 import com.darkmodestudio.dpsaver.model.StatusMediaItem
 import com.darkmodestudio.dpsaver.service.ListenerStatusTracker
@@ -31,7 +34,8 @@ import java.io.FileOutputStream
 
 enum class MainTab(val title: String) {
     DPs("Saved DPs"),
-    Statuses("Status Saver")
+    FullRes("Full-Res"),
+    Statuses("Statuses")
 }
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -69,6 +73,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _statusItems = MutableStateFlow<List<StatusMediaItem>>(emptyList())
     val statusItems: StateFlow<List<StatusMediaItem>> = _statusItems.asStateFlow()
 
+    private val _companionUrl = MutableStateFlow(prefs.companionBridgeUrl)
+    val companionUrl: StateFlow<String> = _companionUrl.asStateFlow()
+
+    private val _companionStatus = MutableStateFlow(CompanionStatus())
+    val companionStatus: StateFlow<CompanionStatus> = _companionStatus.asStateFlow()
+
+    private val _companionContacts = MutableStateFlow<List<CompanionContact>>(emptyList())
+    val companionContacts: StateFlow<List<CompanionContact>> = _companionContacts.asStateFlow()
+
+    private val _pairingCode = MutableStateFlow<String?>(null)
+    val pairingCode: StateFlow<String?> = _pairingCode.asStateFlow()
+
+    private val _isFetchingFullRes = MutableStateFlow(false)
+    val isFetchingFullRes: StateFlow<Boolean> = _isFetchingFullRes.asStateFlow()
+
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
 
@@ -96,6 +115,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _isListenerEnabled.value = ListenerStatusTracker.isNotificationAccessEnabled(context)
         refreshDps()
         refreshStatuses()
+        refreshCompanion()
     }
 
     fun refreshDps() {
@@ -111,8 +131,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun refreshCompanion() {
+        viewModelScope.launch {
+            val url = _companionUrl.value
+            val status = CompanionClient.getStatus(url)
+            _companionStatus.value = status
+            if (status.connected) {
+                _companionContacts.value = CompanionClient.fetchContacts(url)
+            }
+        }
+    }
+
+    fun setCompanionUrl(url: String) {
+        prefs.companionBridgeUrl = url
+        _companionUrl.value = prefs.companionBridgeUrl
+        refreshCompanion()
+    }
+
+    fun requestPairingCode(phone: String) {
+        viewModelScope.launch {
+            val res = CompanionClient.requestPairingCode(_companionUrl.value, phone)
+            res.onSuccess { code ->
+                _pairingCode.value = code
+                _message.value = "Pairing code: $code"
+            }.onFailure { err ->
+                _message.value = err.message ?: "Pairing failed"
+            }
+        }
+    }
+
+    fun fetchFullResDp(queryOrPhone: String, jid: String? = null) {
+        if (queryOrPhone.isBlank() && jid.isNullOrBlank()) return
+        viewModelScope.launch {
+            _isFetchingFullRes.value = true
+            val res = CompanionClient.fetchFullResDp(_companionUrl.value, queryOrPhone, jid)
+            res.onSuccess { (name, bitmap) ->
+                val uri = DpMediaRepository.saveEnhancedDp(context, name, bitmap)
+                _message.value = if (uri != null) {
+                    "Saved full-res ${bitmap.width}×${bitmap.height} DP for $name"
+                } else {
+                    "Failed to save DP"
+                }
+                refreshDps()
+            }.onFailure { err ->
+                _message.value = err.message ?: "Could not fetch full-res DP"
+            }
+            _isFetchingFullRes.value = false
+        }
+    }
+
     fun setTab(tab: MainTab) {
         _selectedTab.value = tab
+        if (tab == MainTab.FullRes) refreshCompanion()
     }
 
     fun setSearchQuery(query: String) {

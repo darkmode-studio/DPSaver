@@ -19,6 +19,10 @@ class DpPreferences(context: Context) {
         get() = prefs.getString(KEY_STATUS_TREE_URI, null)
         set(value) = prefs.edit().putString(KEY_STATUS_TREE_URI, value).apply()
 
+    var companionBridgeUrl: String
+        get() = prefs.getString(KEY_COMPANION_URL, DEFAULT_COMPANION_URL) ?: DEFAULT_COMPANION_URL
+        set(value) = prefs.edit().putString(KEY_COMPANION_URL, value.trim().trimEnd('/')).apply()
+
     @Synchronized
     fun hasSeenHash(dedupeKey: String): Boolean {
         val current = prefs.getStringSet(KEY_SEEN_HASHES, emptySet()) ?: emptySet()
@@ -39,6 +43,8 @@ class DpPreferences(context: Context) {
         private const val KEY_CAPTURE_WA = "capture_whatsapp"
         private const val KEY_CAPTURE_W4B = "capture_whatsapp_business"
         private const val KEY_STATUS_TREE_URI = "status_tree_uri"
+        private const val KEY_COMPANION_URL = "companion_bridge_url"
         private const val KEY_SEEN_HASHES = "seen_dp_hashes"
+        const val DEFAULT_COMPANION_URL = "http://127.0.0.1:3847"
     }
 }

@@ -21,6 +21,20 @@ data class StatusMediaItem(
     val sizeBytes: Long
 )
 
+data class CompanionContact(
+    val jid: String,
+    val name: String,
+    val phone: String
+)
+
+data class CompanionStatus(
+    val reachable: Boolean = false,
+    val connected: Boolean = false,
+    val user: String? = null,
+    val contactsCount: Int = 0,
+    val pairingCode: String? = null
+)
+
 enum class CropShape(val label: String) {
     Original("Original"),
     Circle("Circle")
@@ -28,8 +42,8 @@ enum class CropShape(val label: String) {
 
 data class EnhanceConfig(
     val scale: Int = 2,
-    val denoise: Float = 0.25f,
-    val sharpness: Float = 0.45f,
+    val denoise: Float = 0f,
+    val sharpness: Float = 0.65f,
     val contrast: Float = 1.06f,
     val cropShape: CropShape = CropShape.Original
 )

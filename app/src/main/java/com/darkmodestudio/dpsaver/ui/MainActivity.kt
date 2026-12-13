@@ -5,7 +5,6 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.DocumentsContract
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -27,14 +26,17 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.NotificationsActive
@@ -44,6 +46,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -80,6 +83,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
+import com.darkmodestudio.dpsaver.model.CompanionContact
+import com.darkmodestudio.dpsaver.model.CompanionStatus
 import com.darkmodestudio.dpsaver.model.SavedDpItem
 import com.darkmodestudio.dpsaver.model.StatusMediaItem
 import java.text.SimpleDateFormat
@@ -112,6 +117,11 @@ fun DpSaverRootScreen(viewModel: MainViewModel = viewModel()) {
     val captureW4b by viewModel.captureWhatsAppBusiness.collectAsState()
     val statusTreeUri by viewModel.statusTreeUri.collectAsState()
     val statusItems by viewModel.statusItems.collectAsState()
+    val companionUrl by viewModel.companionUrl.collectAsState()
+    val companionStatus by viewModel.companionStatus.collectAsState()
+    val companionContacts by viewModel.companionContacts.collectAsState()
+    val pairingCode by viewModel.pairingCode.collectAsState()
+    val isFetchingFullRes by viewModel.isFetchingFullRes.collectAsState()
     val message by viewModel.message.collectAsState()
 
     var selectedDpForEnhance by remember { mutableStateOf<SavedDpItem?>(null) }
@@ -211,7 +221,7 @@ fun DpSaverRootScreen(viewModel: MainViewModel = viewModel()) {
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            if (!isListenerEnabled) {
+            if (!isListenerEnabled && selectedTab == MainTab.DPs) {
                 OnboardingBanner(
                     onEnableClick = {
                         context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
@@ -271,6 +281,20 @@ fun DpSaverRootScreen(viewModel: MainViewModel = viewModel()) {
                     }
                 }
 
+                MainTab.FullRes -> {
+                    FullResCompanionTab(
+                        bridgeUrl = companionUrl,
+                        status = companionStatus,
+                        contacts = companionContacts,
+                        pairingCode = pairingCode,
+                        isFetching = isFetchingFullRes,
+                        onRefresh = viewModel::refreshCompanion,
+                        onUpdateUrl = viewModel::setCompanionUrl,
+                        onRequestPair = viewModel::requestPairingCode,
+                        onFetchDp = { query, jid -> viewModel.fetchFullResDp(query, jid) }
+                    )
+                }
+
                 MainTab.Statuses -> {
                     StatusSaverTab(
                         treeUri = statusTreeUri,
@@ -314,7 +338,7 @@ fun DpSaverRootScreen(viewModel: MainViewModel = viewModel()) {
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "100% offline. No internet permission. Duplicate avatars are skipped automatically.",
+                    text = "NotificationListener runs locally. Full-Res tab connects to your Baileys Companion Bridge.",
                     color = DpColors.TextMuted,
                     fontSize = 12.sp
                 )
@@ -331,6 +355,206 @@ fun DpSaverRootScreen(viewModel: MainViewModel = viewModel()) {
                     onCheckedChange = viewModel::setCaptureWhatsAppBusiness
                 )
                 Spacer(modifier = Modifier.height(24.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun FullResCompanionTab(
+    bridgeUrl: String,
+    status: CompanionStatus,
+    contacts: List<CompanionContact>,
+    pairingCode: String?,
+    isFetching: Boolean,
+    onRefresh: () -> Unit,
+    onUpdateUrl: (String) -> Unit,
+    onRequestPair: (String) -> Unit,
+    onFetchDp: (String, String?) -> Unit
+) {
+    var urlInput by remember(bridgeUrl) { mutableStateOf(bridgeUrl) }
+    var phoneInput by remember { mutableStateOf("") }
+    var lookupInput by remember { mutableStateOf("") }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(DpColors.SurfaceCard)
+                .border(1.dp, DpColors.BorderSubtle, RoundedCornerShape(16.dp))
+                .padding(14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = when {
+                            status.connected -> "Baileys Linked"
+                            status.reachable -> "Bridge Online (Not Linked)"
+                            else -> "Bridge Offline"
+                        },
+                        color = when {
+                            status.connected -> DpColors.WhatsAppGreen
+                            status.reachable -> DpColors.AccentCyan
+                            else -> DpColors.DangerRed
+                        },
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (status.connected) "${status.contactsCount} contacts synced" else "Run companion-bridge in Termux",
+                        color = DpColors.TextMuted,
+                        fontSize = 11.sp
+                    )
+                }
+                IconButton(onClick = onRefresh) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = DpColors.TextPrimary)
+                }
+            }
+
+            if (!status.reachable) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = urlInput,
+                        onValueChange = { urlInput = it },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        label = { Text("Bridge URL", fontSize = 11.sp) },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = DpColors.WhatsAppGreen,
+                            unfocusedBorderColor = DpColors.BorderSubtle,
+                            focusedTextColor = DpColors.TextPrimary,
+                            unfocusedTextColor = DpColors.TextPrimary
+                        )
+                    )
+                    Button(
+                        onClick = { onUpdateUrl(urlInput) },
+                        colors = ButtonDefaults.buttonColors(containerColor = DpColors.SurfaceElevated),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Connect", color = DpColors.TextPrimary, fontSize = 12.sp)
+                    }
+                }
+            } else if (!status.connected) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = phoneInput,
+                        onValueChange = { phoneInput = it },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        placeholder = { Text("9198XXXXXXXX", color = DpColors.TextMuted) },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = DpColors.WhatsAppGreen,
+                            unfocusedBorderColor = DpColors.BorderSubtle,
+                            focusedTextColor = DpColors.TextPrimary,
+                            unfocusedTextColor = DpColors.TextPrimary
+                        )
+                    )
+                    Button(
+                        onClick = { onRequestPair(phoneInput) },
+                        colors = ButtonDefaults.buttonColors(containerColor = DpColors.WhatsAppGreen),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Get Code", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                }
+                if (!pairingCode.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Enter in WhatsApp → Linked Devices → Link with phone number: $pairingCode",
+                        color = DpColors.AccentCyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = lookupInput,
+                onValueChange = { lookupInput = it },
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+                placeholder = { Text("Name or 9198XXXXXXXX...", color = DpColors.TextMuted) },
+                shape = RoundedCornerShape(14.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = DpColors.WhatsAppGreen,
+                    unfocusedBorderColor = DpColors.BorderSubtle,
+                    focusedTextColor = DpColors.TextPrimary,
+                    unfocusedTextColor = DpColors.TextPrimary,
+                    focusedContainerColor = DpColors.SurfaceCard,
+                    unfocusedContainerColor = DpColors.SurfaceCard
+                )
+            )
+            Button(
+                onClick = { onFetchDp(lookupInput, null) },
+                enabled = status.connected && !isFetching && lookupInput.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(containerColor = DpColors.WhatsAppGreen),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.height(52.dp)
+            ) {
+                if (isFetching) {
+                    CircularProgressIndicator(color = Color(0xFF071A0E), modifier = Modifier.size(18.dp))
+                } else {
+                    Icon(Icons.Rounded.CloudDownload, contentDescription = "Fetch", modifier = Modifier.size(20.dp))
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        LazyColumn(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(bottom = 24.dp),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            val filtered = contacts.filter {
+                lookupInput.isBlank() ||
+                    it.name.contains(lookupInput, ignoreCase = true) ||
+                    it.phone.contains(lookupInput)
+            }
+            items(filtered, key = { it.jid }) { contact ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(DpColors.SurfaceCard)
+                        .border(1.dp, DpColors.BorderSubtle, RoundedCornerShape(14.dp))
+                        .clickable { onFetchDp(contact.name, contact.jid) }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = contact.name,
+                            color = DpColors.TextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (contact.phone.isNotBlank()) {
+                            Text(text = "+${contact.phone}", color = DpColors.TextMuted, fontSize = 11.sp)
+                        }
+                    }
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = "Download Full-Res",
+                        tint = DpColors.WhatsAppGreen
+                    )
+                }
             }
         }
     }
@@ -404,7 +628,7 @@ private fun OnboardingBanner(onEnableClick: () -> Unit) {
         }
         Spacer(modifier = Modifier.height(6.dp))
         Text(
-            text = "DP Saver reads incoming WhatsApp & WA Business notification icons locally on your phone to save sender DPs to Pictures/DP Saver. No internet access, no root.",
+            text = "DP Saver reads incoming WhatsApp & WA Business notification icons locally on your phone to save sender DPs to Pictures/DP Saver.",
             color = DpColors.TextMuted,
             fontSize = 12.sp
         )
@@ -546,7 +770,7 @@ private fun EmptyDpState(isListenerEnabled: Boolean) {
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Whenever a contact messages you on WhatsApp, their profile picture is captured & deduplicated here.",
+                text = "Incoming message avatars save automatically, or use the Full-Res tab with Baileys for original 640×640+ DPs.",
                 color = DpColors.TextMuted,
                 fontSize = 12.sp
             )
