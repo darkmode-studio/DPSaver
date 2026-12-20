@@ -4,11 +4,11 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import com.darkmodestudio.dpsaver.model.CompanionContact
 import com.darkmodestudio.dpsaver.model.CompanionStatus
+import com.darkmodestudio.dpsaver.model.DpChangeEvent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
@@ -17,11 +17,18 @@ import java.net.URLEncoder
 
 object CompanionClient {
 
-    suspend fun getStatus(baseUrl: String): CompanionStatus = withContext(Dispatchers.IO) {
+    private fun HttpURLConnection.applyAuth(authToken: String) {
+        if (authToken.isNotBlank()) {
+            setRequestProperty("Authorization", "Bearer ${authToken.trim()}")
+        }
+    }
+
+    suspend fun getStatus(baseUrl: String, authToken: String = ""): CompanionStatus = withContext(Dispatchers.IO) {
         try {
             val conn = (URL("${baseUrl.trimEnd('/')}/status").openConnection() as HttpURLConnection).apply {
                 connectTimeout = 2500
                 readTimeout = 3000
+                applyAuth(authToken)
             }
             if (conn.responseCode != 200) return@withContext CompanionStatus(reachable = false)
             val json = JSONObject(conn.inputStream.bufferedReader().use(BufferedReader::readText))
@@ -30,14 +37,20 @@ object CompanionClient {
                 connected = json.optBoolean("connected", false),
                 user = json.optString("user").takeIf { it.isNotBlank() && it != "null" },
                 contactsCount = json.optInt("contactsCount", 0),
-                pairingCode = json.optString("pairingCode").takeIf { it.isNotBlank() && it != "null" }
+                pairingCode = json.optString("pairingCode").takeIf { it.isNotBlank() && it != "null" },
+                recentChangesCount = json.optInt("recentChangesCount", 0),
+                authProtected = json.optBoolean("authProtected", false)
             )
         } catch (_: Exception) {
             CompanionStatus(reachable = false)
         }
     }
 
-    suspend fun requestPairingCode(baseUrl: String, phone: String): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun requestPairingCode(
+        baseUrl: String,
+        phone: String,
+        authToken: String = ""
+    ): Result<String> = withContext(Dispatchers.IO) {
         try {
             val conn = (URL("${baseUrl.trimEnd('/')}/pair").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -45,6 +58,7 @@ object CompanionClient {
                 readTimeout = 15000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
+                applyAuth(authToken)
             }
             OutputStreamWriter(conn.outputStream).use {
                 it.write(JSONObject().put("phone", phone).toString())
@@ -64,12 +78,17 @@ object CompanionClient {
         }
     }
 
-    suspend fun fetchContacts(baseUrl: String, query: String = ""): List<CompanionContact> = withContext(Dispatchers.IO) {
+    suspend fun fetchContacts(
+        baseUrl: String,
+        query: String = "",
+        authToken: String = ""
+    ): List<CompanionContact> = withContext(Dispatchers.IO) {
         try {
             val q = URLEncoder.encode(query, "UTF-8")
             val conn = (URL("${baseUrl.trimEnd('/')}/contacts?q=$q").openConnection() as HttpURLConnection).apply {
                 connectTimeout = 3000
                 readTimeout = 5000
+                applyAuth(authToken)
             }
             if (conn.responseCode != 200) return@withContext emptyList()
             val json = JSONObject(conn.inputStream.bufferedReader().use(BufferedReader::readText))
@@ -91,10 +110,42 @@ object CompanionClient {
         }
     }
 
+    suspend fun fetchRecentChanges(
+        baseUrl: String,
+        sinceMs: Long = 0L,
+        authToken: String = ""
+    ): List<DpChangeEvent> = withContext(Dispatchers.IO) {
+        try {
+            val conn = (URL("${baseUrl.trimEnd('/')}/changes?since=$sinceMs").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 3000
+                readTimeout = 5000
+                applyAuth(authToken)
+            }
+            if (conn.responseCode != 200) return@withContext emptyList()
+            val json = JSONObject(conn.inputStream.bufferedReader().use(BufferedReader::readText))
+            val arr = json.optJSONArray("changes") ?: return@withContext emptyList()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val item = arr.getJSONObject(i)
+                    add(
+                        DpChangeEvent(
+                            jid = item.optString("jid"),
+                            name = item.optString("name"),
+                            timestampMs = item.optLong("timestampMs", 0L)
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     suspend fun fetchFullResDp(
         baseUrl: String,
         queryOrPhone: String,
-        jid: String? = null
+        jid: String? = null,
+        authToken: String = ""
     ): Result<Pair<String, Bitmap>> = withContext(Dispatchers.IO) {
         try {
             val param = if (!jid.isNullOrBlank()) {
@@ -105,6 +156,7 @@ object CompanionClient {
             val conn = (URL("${baseUrl.trimEnd('/')}/dp?$param&download=1").openConnection() as HttpURLConnection).apply {
                 connectTimeout = 5000
                 readTimeout = 15000
+                applyAuth(authToken)
             }
             if (conn.responseCode !in 200..299) {
                 val errBody = conn.errorStream?.bufferedReader()?.use(BufferedReader::readText) ?: "{}"

@@ -17,6 +17,7 @@ import com.darkmodestudio.dpsaver.data.DpMediaRepository
 import com.darkmodestudio.dpsaver.data.DpPreferences
 import com.darkmodestudio.dpsaver.model.CompanionContact
 import com.darkmodestudio.dpsaver.model.CompanionStatus
+import com.darkmodestudio.dpsaver.model.ContactDpGroup
 import com.darkmodestudio.dpsaver.model.SavedDpItem
 import com.darkmodestudio.dpsaver.model.StatusMediaItem
 import com.darkmodestudio.dpsaver.service.ListenerStatusTracker
@@ -50,11 +51,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
     private val _allDps = MutableStateFlow<List<SavedDpItem>>(emptyList())
+
+    private val _watchlist = MutableStateFlow(prefs.getWatchlist())
+    val watchlist: StateFlow<Set<String>> = _watchlist.asStateFlow()
+
     val filteredDps: StateFlow<List<SavedDpItem>> = combine(_allDps, _searchQuery) { list, q ->
         val query = q.trim()
         if (query.isEmpty()) list
         else list.filter { it.senderName.contains(query, ignoreCase = true) }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val contactGroups: StateFlow<List<ContactDpGroup>> = combine(filteredDps, _watchlist) { list, watched ->
+        list.groupBy { it.senderName.trim().lowercase() }
+            .values
+            .mapNotNull { items ->
+                val sorted = items.sortedByDescending { it.dateAddedSec }
+                val latest = sorted.firstOrNull() ?: return@mapNotNull null
+                val isWatched = latest.senderName.trim().lowercase() in watched
+                ContactDpGroup(
+                    senderName = latest.senderName,
+                    latest = latest,
+                    history = sorted,
+                    isWatchlisted = isWatched
+                )
+            }
+            .sortedWith(
+                compareByDescending<ContactDpGroup> { it.isWatchlisted }
+                    .thenByDescending { it.latest.dateAddedSec }
+            )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _groupByContact = MutableStateFlow(prefs.groupByContact)
+    val groupByContact: StateFlow<Boolean> = _groupByContact.asStateFlow()
 
     private val _isListenerEnabled = MutableStateFlow(ListenerStatusTracker.isNotificationAccessEnabled(context))
     val isListenerEnabled: StateFlow<Boolean> = _isListenerEnabled.asStateFlow()
@@ -67,6 +95,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _captureWhatsAppBusiness = MutableStateFlow(prefs.captureWhatsAppBusiness)
     val captureWhatsAppBusiness: StateFlow<Boolean> = _captureWhatsAppBusiness.asStateFlow()
 
+    private val _captureTelegram = MutableStateFlow(prefs.captureTelegram)
+    val captureTelegram: StateFlow<Boolean> = _captureTelegram.asStateFlow()
+
+    private val _captureInstagram = MutableStateFlow(prefs.captureInstagram)
+    val captureInstagram: StateFlow<Boolean> = _captureInstagram.asStateFlow()
+
+    private val _captureSignal = MutableStateFlow(prefs.captureSignal)
+    val captureSignal: StateFlow<Boolean> = _captureSignal.asStateFlow()
+
+    private val _autoUpgradeViaBridge = MutableStateFlow(prefs.autoUpgradeViaBridge)
+    val autoUpgradeViaBridge: StateFlow<Boolean> = _autoUpgradeViaBridge.asStateFlow()
+
     private val _statusTreeUri = MutableStateFlow(prefs.statusTreeUri?.let { Uri.parse(it) })
     val statusTreeUri: StateFlow<Uri?> = _statusTreeUri.asStateFlow()
 
@@ -75,6 +115,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _companionUrl = MutableStateFlow(prefs.companionBridgeUrl)
     val companionUrl: StateFlow<String> = _companionUrl.asStateFlow()
+
+    private val _companionToken = MutableStateFlow(prefs.companionAuthToken)
+    val companionToken: StateFlow<String> = _companionToken.asStateFlow()
 
     private val _companionStatus = MutableStateFlow(CompanionStatus())
     val companionStatus: StateFlow<CompanionStatus> = _companionStatus.asStateFlow()
@@ -134,10 +177,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshCompanion() {
         viewModelScope.launch {
             val url = _companionUrl.value
-            val status = CompanionClient.getStatus(url)
+            val token = _companionToken.value
+            val status = CompanionClient.getStatus(url, token)
             _companionStatus.value = status
             if (status.connected) {
-                _companionContacts.value = CompanionClient.fetchContacts(url)
+                _companionContacts.value = CompanionClient.fetchContacts(url, authToken = token)
             }
         }
     }
@@ -148,9 +192,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshCompanion()
     }
 
+    fun setCompanionToken(token: String) {
+        prefs.companionAuthToken = token
+        _companionToken.value = prefs.companionAuthToken
+        refreshCompanion()
+    }
+
     fun requestPairingCode(phone: String) {
         viewModelScope.launch {
-            val res = CompanionClient.requestPairingCode(_companionUrl.value, phone)
+            val res = CompanionClient.requestPairingCode(_companionUrl.value, phone, _companionToken.value)
             res.onSuccess { code ->
                 _pairingCode.value = code
                 _message.value = "Pairing code: $code"
@@ -164,17 +214,62 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (queryOrPhone.isBlank() && jid.isNullOrBlank()) return
         viewModelScope.launch {
             _isFetchingFullRes.value = true
-            val res = CompanionClient.fetchFullResDp(_companionUrl.value, queryOrPhone, jid)
+            val res = CompanionClient.fetchFullResDp(
+                baseUrl = _companionUrl.value,
+                queryOrPhone = queryOrPhone,
+                jid = jid,
+                authToken = _companionToken.value
+            )
             res.onSuccess { (name, bitmap) ->
-                val uri = DpMediaRepository.saveEnhancedDp(context, name, bitmap)
-                _message.value = if (uri != null) {
-                    "Saved full-res ${bitmap.width}×${bitmap.height} DP for $name"
-                } else {
-                    "Failed to save DP"
+                val outcome = withContext(Dispatchers.IO) {
+                    DpMediaRepository.saveDpIfNew(context, name, bitmap, isFullRes = true)
+                }
+                _message.value = when (outcome) {
+                    DpMediaRepository.SaveOutcome.SAVED ->
+                        "Saved full-res ${bitmap.width}×${bitmap.height} DP for $name"
+                    DpMediaRepository.SaveOutcome.DUPLICATE_SKIPPED ->
+                        "Already have this exact full-res DP for $name"
+                    else -> "Failed to save DP"
                 }
                 refreshDps()
             }.onFailure { err ->
                 _message.value = err.message ?: "Could not fetch full-res DP"
+            }
+            _isFetchingFullRes.value = false
+        }
+    }
+
+    fun syncRecentBridgeChanges() {
+        viewModelScope.launch {
+            _isFetchingFullRes.value = true
+            val url = _companionUrl.value
+            val token = _companionToken.value
+            val since = prefs.lastChangesSyncMs
+            val changes = CompanionClient.fetchRecentChanges(url, since, token)
+            if (changes.isEmpty()) {
+                _message.value = "No new DP changes detected by bridge yet"
+                _isFetchingFullRes.value = false
+                return@launch
+            }
+            var savedCount = 0
+            var latestTs = since
+            for (evt in changes.distinctBy { it.jid }) {
+                if (evt.timestampMs > latestTs) latestTs = evt.timestampMs
+                val res = CompanionClient.fetchFullResDp(url, evt.name, evt.jid, token)
+                res.onSuccess { (name, bmp) ->
+                    val outcome = withContext(Dispatchers.IO) {
+                        DpMediaRepository.saveDpIfNew(context, name, bmp, isFullRes = true)
+                    }
+                    if (outcome == DpMediaRepository.SaveOutcome.SAVED) savedCount++
+                }
+            }
+            prefs.lastChangesSyncMs = latestTs
+            refreshDps()
+            refreshCompanion()
+            _message.value = if (savedCount > 0) {
+                "Synced $savedCount updated full-res DP(s)"
+            } else {
+                "Checked ${changes.size} change(s) — all already saved"
             }
             _isFetchingFullRes.value = false
         }
@@ -189,6 +284,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _searchQuery.value = query
     }
 
+    fun setGroupByContact(enabled: Boolean) {
+        prefs.groupByContact = enabled
+        _groupByContact.value = enabled
+    }
+
+    fun toggleWatchlist(senderName: String) {
+        val added = prefs.toggleWatchlist(senderName)
+        _watchlist.value = prefs.getWatchlist()
+        _message.value = if (added) "Added $senderName to VIP Watchlist" else "Removed $senderName from Watchlist"
+    }
+
     fun setCaptureWhatsApp(enabled: Boolean) {
         prefs.captureWhatsApp = enabled
         _captureWhatsApp.value = enabled
@@ -197,6 +303,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setCaptureWhatsAppBusiness(enabled: Boolean) {
         prefs.captureWhatsAppBusiness = enabled
         _captureWhatsAppBusiness.value = enabled
+    }
+
+    fun setCaptureTelegram(enabled: Boolean) {
+        prefs.captureTelegram = enabled
+        _captureTelegram.value = enabled
+    }
+
+    fun setCaptureInstagram(enabled: Boolean) {
+        prefs.captureInstagram = enabled
+        _captureInstagram.value = enabled
+    }
+
+    fun setCaptureSignal(enabled: Boolean) {
+        prefs.captureSignal = enabled
+        _captureSignal.value = enabled
+    }
+
+    fun setAutoUpgradeViaBridge(enabled: Boolean) {
+        prefs.autoUpgradeViaBridge = enabled
+        _autoUpgradeViaBridge.value = enabled
+    }
+
+    fun rebindListener() {
+        ListenerStatusTracker.requestRebind(context)
+        _message.value = "Requested listener rebind"
     }
 
     fun setStatusTreeUri(uri: Uri) {
@@ -227,6 +358,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val saved = DpMediaRepository.saveStatusToGallery(context, item)
             _message.value = if (saved != null) "Saved ${item.name} to gallery" else "Failed to save status"
+            refreshStatuses()
+        }
+    }
+
+    fun saveAllUnsavedStatuses() {
+        viewModelScope.launch {
+            val unsaved = _statusItems.value.filter { !it.isSaved }
+            if (unsaved.isEmpty()) {
+                _message.value = "All visible statuses are already saved"
+                return@launch
+            }
+            val count = DpMediaRepository.saveStatusesBatch(context, unsaved)
+            refreshStatuses()
+            _message.value = "Saved $count new status(es) to gallery"
         }
     }
 

@@ -28,7 +28,10 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -79,6 +82,8 @@ fun EnhanceDpDialog(
 
     val companionStatus by viewModel.companionStatus.collectAsState()
     val isFetchingFullRes by viewModel.isFetchingFullRes.collectAsState()
+    val watchlist by viewModel.watchlist.collectAsState()
+    val isWatchlisted = item.senderName.trim().lowercase() in watchlist
 
     var sourceBitmap by remember(item.id) { mutableStateOf<Bitmap?>(null) }
     var enhancedBitmap by remember(item.id) { mutableStateOf<Bitmap?>(null) }
@@ -130,6 +135,16 @@ fun EnhanceDpDialog(
                             text = "DP Enhancer • $dims",
                             color = DpColors.AccentCyan,
                             fontSize = 12.sp
+                        )
+                    }
+                    IconButton(onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        viewModel.toggleWatchlist(item.senderName)
+                    }) {
+                        Icon(
+                            imageVector = if (isWatchlisted) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                            contentDescription = "VIP Watchlist",
+                            tint = if (isWatchlisted) DpColors.WhatsAppGreen else DpColors.TextMuted
                         )
                     }
                     IconButton(onClick = {
@@ -335,6 +350,33 @@ fun EnhanceDpDialog(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Share", color = DpColors.TextPrimary)
                     }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                OutlinedButton(
+                    onClick = {
+                        val bmp = enhancedBitmap ?: return@OutlinedButton
+                        scope.launch {
+                            val attachUri = viewModel.createShareUri(bmp, item.senderName) ?: item.contentUri
+                            val attachIntent = Intent(Intent.ACTION_ATTACH_DATA).apply {
+                                addCategory(Intent.CATEGORY_DEFAULT)
+                                setDataAndType(attachUri, "image/png")
+                                putExtra("mimeType", "image/png")
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            try {
+                                context.startActivity(Intent.createChooser(attachIntent, "Set as Contact Photo"))
+                            } catch (_: Exception) {
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Icon(Icons.Rounded.Person, contentDescription = null, tint = DpColors.AccentCyan, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Set as Contact Photo / Wallpaper", color = DpColors.TextPrimary, fontSize = 13.sp)
                 }
             }
         }

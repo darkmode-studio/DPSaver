@@ -2,6 +2,7 @@ package com.darkmodestudio.dpsaver.enhance
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
@@ -11,6 +12,8 @@ import com.darkmodestudio.dpsaver.model.EnhanceConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+import kotlin.math.floor
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -24,19 +27,9 @@ object DpEnhancer {
         }
 
         if (config.scale > 1) {
-            var remaining = config.scale
-            while (remaining > 1) {
-                val step = if (remaining >= 2) 2 else remaining
-                val targetW = (current.width * step).coerceAtMost(2048)
-                val targetH = (current.height * step).coerceAtMost(2048)
-                current = Bitmap.createScaledBitmap(current, targetW, targetH, true)
-                remaining = if (remaining == 3) 1 else remaining / 2
-            }
-            if (config.scale == 3 && current.width < source.width * 3) {
-                val targetW = (source.width * 3).coerceAtMost(2048)
-                val targetH = (source.height * 3).coerceAtMost(2048)
-                current = Bitmap.createScaledBitmap(current, targetW, targetH, true)
-            }
+            val targetW = (current.width * config.scale).coerceAtMost(2048)
+            val targetH = (current.height * config.scale).coerceAtMost(2048)
+            current = bicubicScale(current, targetW, targetH)
         }
 
         if (config.sharpness > 0.02f || abs(config.contrast - 1f) > 0.01f) {
@@ -47,11 +40,100 @@ object DpEnhancer {
             )
         }
 
-        if (config.cropShape == CropShape.Circle) {
-            current = applyCircleCrop(current)
+        current = when (config.cropShape) {
+            CropShape.Circle -> applyCircleCrop(current)
+            CropShape.SquarePad -> applySquarePad(current)
+            CropShape.Original -> current
         }
 
         current
+    }
+
+    /**
+     * Separable Catmull-Rom bicubic resampler for crisp avatar upscaling without bilinear muddiness.
+     */
+    private fun bicubicScale(src: Bitmap, dstW: Int, dstH: Int): Bitmap {
+        val srcW = src.width
+        val srcH = src.height
+        if (srcW == dstW && srcH == dstH) return src
+
+        val srcPixels = IntArray(srcW * srcH)
+        src.getPixels(srcPixels, 0, srcW, 0, 0, srcW, srcH)
+
+        // Horizontal pass: srcW x srcH -> dstW x srcH
+        val temp = IntArray(dstW * srcH)
+        val scaleX = srcW.toFloat() / dstW.toFloat()
+        for (y in 0 until srcH) {
+            val srcRow = y * srcW
+            val dstRow = y * dstW
+            for (x in 0 until dstW) {
+                val fx = (x + 0.5f) * scaleX - 0.5f
+                val ix = floor(fx).toInt()
+                val t = fx - ix
+                val w0 = catmullRom(t + 1f)
+                val w1 = catmullRom(t)
+                val w2 = catmullRom(1f - t)
+                val w3 = catmullRom(2f - t)
+
+                val p0 = srcPixels[srcRow + (ix - 1).coerceIn(0, srcW - 1)]
+                val p1 = srcPixels[srcRow + ix.coerceIn(0, srcW - 1)]
+                val p2 = srcPixels[srcRow + (ix + 1).coerceIn(0, srcW - 1)]
+                val p3 = srcPixels[srcRow + (ix + 2).coerceIn(0, srcW - 1)]
+                temp[dstRow + x] = blend4(p0, p1, p2, p3, w0, w1, w2, w3)
+            }
+        }
+
+        // Vertical pass: dstW x srcH -> dstW x dstH
+        val dstPixels = IntArray(dstW * dstH)
+        val scaleY = srcH.toFloat() / dstH.toFloat()
+        for (y in 0 until dstH) {
+            val fy = (y + 0.5f) * scaleY - 0.5f
+            val iy = floor(fy).toInt()
+            val t = fy - iy
+            val w0 = catmullRom(t + 1f)
+            val w1 = catmullRom(t)
+            val w2 = catmullRom(1f - t)
+            val w3 = catmullRom(2f - t)
+
+            val r0 = (iy - 1).coerceIn(0, srcH - 1) * dstW
+            val r1 = iy.coerceIn(0, srcH - 1) * dstW
+            val r2 = (iy + 1).coerceIn(0, srcH - 1) * dstW
+            val r3 = (iy + 2).coerceIn(0, srcH - 1) * dstW
+            val dstRow = y * dstW
+
+            for (x in 0 until dstW) {
+                dstPixels[dstRow + x] = blend4(
+                    temp[r0 + x], temp[r1 + x], temp[r2 + x], temp[r3 + x],
+                    w0, w1, w2, w3
+                )
+            }
+        }
+
+        return Bitmap.createBitmap(dstPixels, dstW, dstH, Bitmap.Config.ARGB_8888)
+    }
+
+    private fun catmullRom(d: Float): Float {
+        val x = abs(d)
+        return when {
+            x <= 1f -> (1.5f * x - 2.5f) * x * x + 1f
+            x < 2f -> ((-0.5f * x + 2.5f) * x - 4f) * x + 2f
+            else -> 0f
+        }
+    }
+
+    private fun blend4(
+        p0: Int, p1: Int, p2: Int, p3: Int,
+        w0: Float, w1: Float, w2: Float, w3: Float
+    ): Int {
+        val a = (((p0 ushr 24) and 0xFF) * w0 + ((p1 ushr 24) and 0xFF) * w1 +
+            ((p2 ushr 24) and 0xFF) * w2 + ((p3 ushr 24) and 0xFF) * w3).roundToInt().coerceIn(0, 255)
+        val r = (((p0 ushr 16) and 0xFF) * w0 + ((p1 ushr 16) and 0xFF) * w1 +
+            ((p2 ushr 16) and 0xFF) * w2 + ((p3 ushr 16) and 0xFF) * w3).roundToInt().coerceIn(0, 255)
+        val g = (((p0 ushr 8) and 0xFF) * w0 + ((p1 ushr 8) and 0xFF) * w1 +
+            ((p2 ushr 8) and 0xFF) * w2 + ((p3 ushr 8) and 0xFF) * w3).roundToInt().coerceIn(0, 255)
+        val b = ((p0 and 0xFF) * w0 + (p1 and 0xFF) * w1 +
+            (p2 and 0xFF) * w2 + (p3 and 0xFF) * w3).roundToInt().coerceIn(0, 255)
+        return (a shl 24) or (r shl 16) or (g shl 8) or b
     }
 
     private fun edgePreservingDenoise(src: Bitmap, strength: Float): Bitmap {
@@ -161,6 +243,29 @@ object DpEnhancer {
         val left = ((src.width - size) / 2f)
         val top = ((src.height - size) / 2f)
         canvas.drawBitmap(src, -left, -top, paint)
+        return output
+    }
+
+    /**
+     * Composites circular-masked or non-square avatars onto a soft blurred-color square canvas.
+     */
+    private fun applySquarePad(src: Bitmap): Bitmap {
+        val size = max(src.width, src.height)
+        val output = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+        // Fast soft backdrop via heavy downsample -> upsample
+        val tiny = Bitmap.createScaledBitmap(src, 12, 12, true)
+        val backdrop = Bitmap.createScaledBitmap(tiny, size, size, true)
+        tiny.recycle()
+        canvas.drawColor(Color.parseColor("#0D0F12"))
+        val bgPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = 155 }
+        canvas.drawBitmap(backdrop, 0f, 0f, bgPaint)
+        backdrop.recycle()
+
+        val inset = (size * 0.06f)
+        val innerSize = size - inset * 2f
+        val dstRect = RectF(inset, inset, inset + innerSize, inset + innerSize)
+        canvas.drawBitmap(src, null, dstRect, Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG))
         return output
     }
 }

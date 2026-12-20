@@ -1,9 +1,13 @@
 package com.darkmodestudio.dpsaver.service
 
+import android.Manifest
 import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.Person
 import android.content.ComponentName
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
@@ -13,6 +17,9 @@ import android.os.Bundle
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import androidx.core.content.ContextCompat
+import com.darkmodestudio.dpsaver.R
+import com.darkmodestudio.dpsaver.data.CompanionClient
 import com.darkmodestudio.dpsaver.data.DpMediaRepository
 import com.darkmodestudio.dpsaver.data.DpPreferences
 import kotlinx.coroutines.CoroutineScope
@@ -49,6 +56,15 @@ object ListenerStatusTracker {
             ComponentName.unflattenFromString(it) == component
         }
     }
+
+    fun requestRebind(context: Context) {
+        try {
+            NotificationListenerService.requestRebind(
+                ComponentName(context, DpNotificationListenerService::class.java)
+            )
+        } catch (_: Exception) {
+        }
+    }
 }
 
 class DpNotificationListenerService : NotificationListenerService() {
@@ -58,6 +74,13 @@ class DpNotificationListenerService : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         ListenerStatusTracker.setConnected(true)
+        // Sweep any notifications already sitting in the shade when binding
+        serviceScope.launch {
+            try {
+                activeNotifications?.forEach { processStatusBarNotification(it) }
+            } catch (_: Exception) {
+            }
+        }
     }
 
     override fun onListenerDisconnected() {
@@ -73,28 +96,96 @@ class DpNotificationListenerService : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val statusBar = sbn ?: return
-        val pkg = statusBar.packageName ?: return
-        if (pkg != PKG_WHATSAPP && pkg != PKG_WHATSAPP_BUSINESS) return
+        processStatusBarNotification(statusBar)
+    }
 
+    private fun isPackageEnabled(pkg: String, prefs: DpPreferences): Boolean {
+        return when (pkg) {
+            PKG_WHATSAPP -> prefs.captureWhatsApp
+            PKG_WHATSAPP_BUSINESS -> prefs.captureWhatsAppBusiness
+            PKG_TELEGRAM, PKG_TELEGRAM_WEB, PKG_NEKOGRAM -> prefs.captureTelegram
+            PKG_INSTAGRAM -> prefs.captureInstagram
+            PKG_SIGNAL -> prefs.captureSignal
+            else -> false
+        }
+    }
+
+    private fun processStatusBarNotification(statusBar: StatusBarNotification) {
+        val pkg = statusBar.packageName ?: return
         val prefs = DpPreferences(applicationContext)
-        if (pkg == PKG_WHATSAPP && !prefs.captureWhatsApp) return
-        if (pkg == PKG_WHATSAPP_BUSINESS && !prefs.captureWhatsAppBusiness) return
+        if (!isPackageEnabled(pkg, prefs)) return
 
         val notification = statusBar.notification ?: return
         if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
 
         val extras = notification.extras ?: Bundle.EMPTY
         val extracted = extractSenderAndBitmap(notification, extras) ?: return
+        val isWhatsApp = pkg == PKG_WHATSAPP || pkg == PKG_WHATSAPP_BUSINESS
 
         serviceScope.launch {
             val outcome = DpMediaRepository.saveDpIfNew(
                 context = applicationContext,
                 senderName = extracted.first,
-                bitmap = extracted.second
+                bitmap = extracted.second,
+                isFullRes = false
             )
             if (outcome == DpMediaRepository.SaveOutcome.SAVED) {
                 ListenerStatusTracker.notifyCaptured()
+
+                if (prefs.isWatchlisted(extracted.first)) {
+                    postWatchlistAlert(extracted.first, isFullRes = false)
+                }
+
+                // Auto-upgrade WhatsApp captures to full-res if Companion Bridge is running
+                if (isWhatsApp && prefs.autoUpgradeViaBridge) {
+                    val bridgeRes = CompanionClient.fetchFullResDp(
+                        baseUrl = prefs.companionBridgeUrl,
+                        queryOrPhone = extracted.first,
+                        authToken = prefs.companionAuthToken
+                    )
+                    bridgeRes.onSuccess { (fullName, fullBitmap) ->
+                        val hdOutcome = DpMediaRepository.saveDpIfNew(
+                            context = applicationContext,
+                            senderName = fullName,
+                            bitmap = fullBitmap,
+                            isFullRes = true
+                        )
+                        if (hdOutcome == DpMediaRepository.SaveOutcome.SAVED) {
+                            ListenerStatusTracker.notifyCaptured()
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    private fun postWatchlistAlert(senderName: String, isFullRes: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                applicationContext,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return
+        }
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val channel = NotificationChannel(
+                WATCHLIST_CHANNEL_ID,
+                "Watchlist DP Alerts",
+                NotificationManager.IMPORTANCE_DEFAULT
+            )
+            nm.createNotificationChannel(channel)
+
+            val note = Notification.Builder(applicationContext, WATCHLIST_CHANNEL_ID)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("DP Updated: $senderName")
+                .setContentText(
+                    if (isFullRes) "Saved new full-resolution DP" else "Saved new DP to Pictures/DP Saver"
+                )
+                .setAutoCancel(true)
+                .build()
+            nm.notify(senderName.hashCode(), note)
+        } catch (_: Exception) {
         }
     }
 
@@ -153,7 +244,7 @@ class DpNotificationListenerService : NotificationListenerService() {
         }
 
         val finalBitmap = avatarBitmap ?: return null
-        val finalName = senderName.ifBlank { "WhatsApp Contact" }
+        val finalName = senderName.ifBlank { "Contact" }
         return finalName to finalBitmap
     }
 
@@ -179,5 +270,11 @@ class DpNotificationListenerService : NotificationListenerService() {
     companion object {
         private const val PKG_WHATSAPP = "com.whatsapp"
         private const val PKG_WHATSAPP_BUSINESS = "com.whatsapp.w4b"
+        private const val PKG_TELEGRAM = "org.telegram.messenger"
+        private const val PKG_TELEGRAM_WEB = "org.telegram.messenger.web"
+        private const val PKG_NEKOGRAM = "tw.nekomimi.nekogram"
+        private const val PKG_INSTAGRAM = "com.instagram.android"
+        private const val PKG_SIGNAL = "org.thoughtcrime.securesms"
+        private const val WATCHLIST_CHANNEL_ID = "dp_watchlist_alerts"
     }
 }

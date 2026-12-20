@@ -8,6 +8,7 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
 import com.darkmodestudio.dpsaver.model.SavedDpItem
@@ -27,6 +28,7 @@ object DpMediaRepository {
     enum class SaveOutcome {
         SAVED,
         DUPLICATE_SKIPPED,
+        PLACEHOLDER_SKIPPED,
         FAILED
     }
 
@@ -51,26 +53,101 @@ object DpMediaRepository {
         return digest.take(6).joinToString("") { "%02x".format(it) }
     }
 
+    /**
+     * 64-bit difference hash (dHash) on a 9x8 grayscale downsample.
+     * Catches near-identical re-compressed or slightly re-scaled avatars.
+     */
+    fun computeDHash64(bitmap: Bitmap): Long {
+        val scaled = Bitmap.createScaledBitmap(bitmap, 9, 8, true)
+        var hash = 0L
+        var bit = 0
+        for (y in 0 until 8) {
+            for (x in 0 until 8) {
+                val left = luminance(scaled.getPixel(x, y))
+                val right = luminance(scaled.getPixel(x + 1, y))
+                if (left > right) {
+                    hash = hash or (1L shl bit)
+                }
+                bit++
+            }
+        }
+        if (scaled !== bitmap) scaled.recycle()
+        return hash
+    }
+
+    private fun luminance(pixel: Int): Int {
+        val r = (pixel ushr 16) and 0xFF
+        val g = (pixel ushr 8) and 0xFF
+        val b = pixel and 0xFF
+        return (r * 77 + g * 150 + b * 29) ushr 8
+    }
+
+    /**
+     * Filters out flat 2-tone default silhouette placeholders (like WhatsApp's grey person icon)
+     * while preserving genuine photography including B&W portraits.
+     */
+    fun isLikelyPlaceholderAvatar(bitmap: Bitmap): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 16 || h < 16) return true
+        val sample = Bitmap.createScaledBitmap(bitmap, 24, 24, true)
+        val bins = IntArray(32)
+        var opaqueCount = 0
+        for (y in 0 until 24) {
+            for (x in 0 until 24) {
+                val p = sample.getPixel(x, y)
+                val a = (p ushr 24) and 0xFF
+                if (a < 200) continue
+                opaqueCount++
+                val lum = luminance(p)
+                bins[(lum / 8).coerceIn(0, 31)]++
+            }
+        }
+        if (sample !== bitmap) sample.recycle()
+        if (opaqueCount < 32) return true
+        val top3 = bins.sortedDescending().take(3).sum()
+        return (top3.toFloat() / opaqueCount.toFloat()) > 0.94f
+    }
+
     fun saveDpIfNew(
         context: Context,
         senderName: String,
-        bitmap: Bitmap
+        bitmap: Bitmap,
+        isFullRes: Boolean = false
     ): SaveOutcome {
         if (bitmap.width < 16 || bitmap.height < 16) return SaveOutcome.FAILED
+        if (!isFullRes && isLikelyPlaceholderAvatar(bitmap)) {
+            return SaveOutcome.PLACEHOLDER_SKIPPED
+        }
+
         val prefs = DpPreferences(context)
         val safeSender = sanitizeSenderName(senderName)
         val hash12 = computeBitmapHash12(bitmap)
-        val dedupeKey = "${safeSender.lowercase()}_$hash12"
+        val tierPrefix = if (isFullRes) "hd_" else ""
+        val dedupeKey = "${tierPrefix}${safeSender.lowercase()}_$hash12"
 
         if (prefs.hasSeenHash(dedupeKey) || existsInMediaStoreByHash(context, safeSender, hash12)) {
             prefs.markHashSeen(dedupeKey)
             return SaveOutcome.DUPLICATE_SKIPPED
         }
 
-        val fileName = "DP_${safeSender}_${System.currentTimeMillis()}_$hash12.png"
+        val dHash = computeDHash64(bitmap)
+        val dHashScope = "${tierPrefix}${safeSender.lowercase()}"
+        if (prefs.hasSeenNearDHash(dHashScope, dHash, maxHamming = 4)) {
+            prefs.markHashSeen(dedupeKey)
+            return SaveOutcome.DUPLICATE_SKIPPED
+        }
+
+        val fileName = if (isFullRes) {
+            "DP_${safeSender}_HD_${System.currentTimeMillis()}_$hash12.png"
+        } else {
+            "DP_${safeSender}_${System.currentTimeMillis()}_$hash12.png"
+        }
+
         val savedUri = writePngToMediaStore(context, fileName, bitmap)
         return if (savedUri != null) {
             prefs.markHashSeen(dedupeKey)
+            prefs.markDHashSeen(dHashScope, dHash)
             SaveOutcome.SAVED
         } else {
             SaveOutcome.FAILED
@@ -83,7 +160,8 @@ object DpMediaRepository {
         bitmap: Bitmap
     ): Uri? = withContext(Dispatchers.IO) {
         val safeSender = sanitizeSenderName(senderName)
-        val fileName = "DP_${safeSender}_HD_${System.currentTimeMillis()}.png"
+        val hash12 = computeBitmapHash12(bitmap)
+        val fileName = "DP_${safeSender}_HD_${System.currentTimeMillis()}_$hash12.png"
         writePngToMediaStore(context, fileName, bitmap)
     }
 
@@ -196,6 +274,8 @@ object DpMediaRepository {
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idCol)
                     val displayName = cursor.getString(nameCol) ?: continue
+                    val w = cursor.getInt(widthCol)
+                    val h = cursor.getInt(heightCol)
                     val uri = ContentUris.withAppendedId(
                         MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                         id
@@ -208,8 +288,9 @@ object DpMediaRepository {
                             senderName = parseSenderFromFilename(displayName),
                             dateAddedSec = cursor.getLong(dateCol),
                             sizeBytes = cursor.getLong(sizeCol),
-                            width = cursor.getInt(widthCol),
-                            height = cursor.getInt(heightCol)
+                            width = w,
+                            height = h,
+                            isFullRes = displayName.contains("_HD_") || (w >= 480 && h >= 480)
                         )
                     )
                 }
@@ -224,6 +305,8 @@ object DpMediaRepository {
         val stripped = base.removePrefix("DP_")
         val parts = stripped.split("_")
         return when {
+            parts.size >= 4 && parts[parts.size - 3] == "HD" ->
+                parts.dropLast(3).joinToString(" ")
             parts.size >= 3 && parts[parts.size - 2] == "HD" ->
                 parts.dropLast(2).joinToString(" ")
             parts.size >= 3 ->
@@ -240,31 +323,102 @@ object DpMediaRepository {
         }
     }
 
+    private fun loadSavedStatusNames(context: Context): Set<String> {
+        val names = mutableSetOf<String>()
+        val collections = listOf(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        )
+        val projection = arrayOf(MediaStore.MediaColumns.DISPLAY_NAME)
+        val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?"
+        val args = arrayOf("Status_%")
+        for (col in collections) {
+            try {
+                context.contentResolver.query(col, projection, selection, args, null)?.use { c ->
+                    val nameIdx = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    while (c.moveToNext()) {
+                        val n = c.getString(nameIdx) ?: continue
+                        names.add(n.removePrefix("Status_"))
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return names
+    }
+
+    /**
+     * Fast SAF query via DocumentsContract (5-10x faster than DocumentFile.listFiles()).
+     */
     suspend fun loadStatusesFromSaf(
         context: Context,
         treeUri: Uri
     ): List<StatusMediaItem> = withContext(Dispatchers.IO) {
-        val docTree = DocumentFile.fromTreeUri(context, treeUri) ?: return@withContext emptyList()
-        docTree.listFiles()
-            .asSequence()
-            .filter { it.isFile }
-            .mapNotNull { file ->
-                val name = file.name ?: return@mapNotNull null
-                if (name.startsWith(".")) return@mapNotNull null
+        val savedNames = loadSavedStatusNames(context)
+        val results = mutableListOf<StatusMediaItem>()
+
+        try {
+            val docId = DocumentsContract.getTreeDocumentId(treeUri)
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+            val projection = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                DocumentsContract.Document.COLUMN_SIZE
+            )
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val modIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                val sizeIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_SIZE)
+
+                while (cursor.moveToNext()) {
+                    val childId = cursor.getString(idIdx) ?: continue
+                    val name = cursor.getString(nameIdx) ?: continue
+                    if (name.startsWith(".")) continue
+                    val lower = name.lowercase()
+                    val isVideo = lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".3gp")
+                    val isImage = lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp")
+                    if (!isVideo && !isImage) continue
+
+                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                    results.add(
+                        StatusMediaItem(
+                            uri = docUri,
+                            name = name,
+                            isVideo = isVideo,
+                            lastModified = cursor.getLong(modIdx),
+                            sizeBytes = cursor.getLong(sizeIdx),
+                            isSaved = name in savedNames
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            // Fallback to DocumentFile if DocumentsContract query fails on specific OEMs
+            val docTree = DocumentFile.fromTreeUri(context, treeUri) ?: return@withContext emptyList()
+            docTree.listFiles().forEach { file ->
+                if (!file.isFile) return@forEach
+                val name = file.name ?: return@forEach
+                if (name.startsWith(".")) return@forEach
                 val lower = name.lowercase()
                 val isVideo = lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".3gp")
                 val isImage = lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp")
-                if (!isVideo && !isImage) return@mapNotNull null
-                StatusMediaItem(
-                    uri = file.uri,
-                    name = name,
-                    isVideo = isVideo,
-                    lastModified = file.lastModified(),
-                    sizeBytes = file.length()
+                if (!isVideo && !isImage) return@forEach
+                results.add(
+                    StatusMediaItem(
+                        uri = file.uri,
+                        name = name,
+                        isVideo = isVideo,
+                        lastModified = file.lastModified(),
+                        sizeBytes = file.length(),
+                        isSaved = name in savedNames
+                    )
                 )
             }
-            .sortedByDescending { it.lastModified }
-            .toList()
+        }
+
+        results.sortedByDescending { it.lastModified }
     }
 
     suspend fun saveStatusToGallery(
@@ -315,5 +469,19 @@ object DpMediaRepository {
         } catch (_: Exception) {
             null
         }
+    }
+
+    suspend fun saveStatusesBatch(
+        context: Context,
+        items: List<StatusMediaItem>
+    ): Int = withContext(Dispatchers.IO) {
+        var saved = 0
+        for (item in items) {
+            if (item.isSaved) continue
+            if (saveStatusToGallery(context, item) != null) {
+                saved++
+            }
+        }
+        saved
     }
 }

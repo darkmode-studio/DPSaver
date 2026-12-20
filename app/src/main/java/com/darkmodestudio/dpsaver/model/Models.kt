@@ -10,7 +10,15 @@ data class SavedDpItem(
     val dateAddedSec: Long,
     val sizeBytes: Long,
     val width: Int,
-    val height: Int
+    val height: Int,
+    val isFullRes: Boolean = false
+)
+
+data class ContactDpGroup(
+    val senderName: String,
+    val latest: SavedDpItem,
+    val history: List<SavedDpItem>,
+    val isWatchlisted: Boolean = false
 )
 
 data class StatusMediaItem(
@@ -18,7 +26,8 @@ data class StatusMediaItem(
     val name: String,
     val isVideo: Boolean,
     val lastModified: Long,
-    val sizeBytes: Long
+    val sizeBytes: Long,
+    val isSaved: Boolean = false
 )
 
 data class CompanionContact(
@@ -27,17 +36,26 @@ data class CompanionContact(
     val phone: String
 )
 
+data class DpChangeEvent(
+    val jid: String,
+    val name: String,
+    val timestampMs: Long
+)
+
 data class CompanionStatus(
     val reachable: Boolean = false,
     val connected: Boolean = false,
     val user: String? = null,
     val contactsCount: Int = 0,
-    val pairingCode: String? = null
+    val pairingCode: String? = null,
+    val recentChangesCount: Int = 0,
+    val authProtected: Boolean = false
 )
 
 enum class CropShape(val label: String) {
     Original("Original"),
-    Circle("Circle")
+    Circle("Circle"),
+    SquarePad("Pad")
 }
 
 data class EnhanceConfig(

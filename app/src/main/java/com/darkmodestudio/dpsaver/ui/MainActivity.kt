@@ -43,7 +43,15 @@ import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.ViewAgenda
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import com.darkmodestudio.dpsaver.model.ContactDpGroup
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -113,8 +121,15 @@ fun DpSaverRootScreen(viewModel: MainViewModel = viewModel()) {
     val searchQuery by viewModel.searchQuery.collectAsState()
     val isListenerEnabled by viewModel.isListenerEnabled.collectAsState()
     val isListenerConnected by viewModel.isListenerConnected.collectAsState()
+    val contactGroups by viewModel.contactGroups.collectAsState()
+    val groupByContact by viewModel.groupByContact.collectAsState()
     val captureWa by viewModel.captureWhatsApp.collectAsState()
     val captureW4b by viewModel.captureWhatsAppBusiness.collectAsState()
+    val captureTg by viewModel.captureTelegram.collectAsState()
+    val captureIg by viewModel.captureInstagram.collectAsState()
+    val captureSg by viewModel.captureSignal.collectAsState()
+    val autoUpgradeBridge by viewModel.autoUpgradeViaBridge.collectAsState()
+    val companionToken by viewModel.companionToken.collectAsState()
     val statusTreeUri by viewModel.statusTreeUri.collectAsState()
     val statusItems by viewModel.statusItems.collectAsState()
     val companionUrl by viewModel.companionUrl.collectAsState()
@@ -125,6 +140,7 @@ fun DpSaverRootScreen(viewModel: MainViewModel = viewModel()) {
     val message by viewModel.message.collectAsState()
 
     var selectedDpForEnhance by remember { mutableStateOf<SavedDpItem?>(null) }
+    var selectedGroupForTimeline by remember { mutableStateOf<ContactDpGroup?>(null) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -144,7 +160,7 @@ fun DpSaverRootScreen(viewModel: MainViewModel = viewModel()) {
 
     LaunchedEffect(Unit) {
         val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+            arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.POST_NOTIFICATIONS)
         } else if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
             arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE)
         } else {
@@ -239,30 +255,75 @@ fun DpSaverRootScreen(viewModel: MainViewModel = viewModel()) {
 
             when (selectedTab) {
                 MainTab.DPs -> {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = viewModel::setSearchQuery,
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text("Search contact name...", color = DpColors.TextMuted) },
-                        leadingIcon = {
-                            Icon(Icons.Rounded.Search, contentDescription = null, tint = DpColors.TextMuted)
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = DpColors.WhatsAppGreen,
-                            unfocusedBorderColor = DpColors.BorderSubtle,
-                            focusedTextColor = DpColors.TextPrimary,
-                            unfocusedTextColor = DpColors.TextPrimary,
-                            focusedContainerColor = DpColors.SurfaceCard,
-                            unfocusedContainerColor = DpColors.SurfaceCard
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = viewModel::setSearchQuery,
+                            modifier = Modifier.weight(1f),
+                            placeholder = { Text("Search contact name...", color = DpColors.TextMuted) },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Search, contentDescription = null, tint = DpColors.TextMuted)
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = DpColors.WhatsAppGreen,
+                                unfocusedBorderColor = DpColors.BorderSubtle,
+                                focusedTextColor = DpColors.TextPrimary,
+                                unfocusedTextColor = DpColors.TextPrimary,
+                                focusedContainerColor = DpColors.SurfaceCard,
+                                unfocusedContainerColor = DpColors.SurfaceCard
+                            )
                         )
-                    )
+                        Box(
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(DpColors.SurfaceCard)
+                                .border(1.dp, DpColors.BorderSubtle, RoundedCornerShape(14.dp))
+                                .clickable { viewModel.setGroupByContact(!groupByContact) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (groupByContact) Icons.Rounded.ViewAgenda else Icons.Rounded.GridView,
+                                contentDescription = "Toggle Contact Grouping",
+                                tint = if (groupByContact) DpColors.WhatsAppGreen else DpColors.TextMuted,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
 
                     Spacer(modifier = Modifier.height(12.dp))
 
                     if (dps.isEmpty()) {
                         EmptyDpState(isListenerEnabled = isListenerEnabled)
+                    } else if (groupByContact) {
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(2),
+                            contentPadding = PaddingValues(bottom = 24.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            items(contactGroups, key = { it.senderName.lowercase() }) { group ->
+                                DpGridCard(
+                                    item = group.latest,
+                                    versionCount = group.history.size,
+                                    isWatchlisted = group.isWatchlisted,
+                                    onClick = {
+                                        if (group.history.size > 1) {
+                                            selectedGroupForTimeline = group
+                                        } else {
+                                            selectedDpForEnhance = group.latest
+                                        }
+                                    }
+                                )
+                            }
+                        }
                     } else {
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(2),
@@ -291,7 +352,8 @@ fun DpSaverRootScreen(viewModel: MainViewModel = viewModel()) {
                         onRefresh = viewModel::refreshCompanion,
                         onUpdateUrl = viewModel::setCompanionUrl,
                         onRequestPair = viewModel::requestPairingCode,
-                        onFetchDp = { query, jid -> viewModel.fetchFullResDp(query, jid) }
+                        onFetchDp = { query, jid -> viewModel.fetchFullResDp(query, jid) },
+                        onSyncChanges = viewModel::syncRecentBridgeChanges
                     )
                 }
 
@@ -306,7 +368,8 @@ fun DpSaverRootScreen(viewModel: MainViewModel = viewModel()) {
                             safLauncher.launch(initial)
                         },
                         onRefresh = viewModel::refreshStatuses,
-                        onSave = viewModel::saveStatusItem
+                        onSave = viewModel::saveStatusItem,
+                        onSaveAll = viewModel::saveAllUnsavedStatuses
                     )
                 }
             }
@@ -321,7 +384,66 @@ fun DpSaverRootScreen(viewModel: MainViewModel = viewModel()) {
         )
     }
 
+    selectedGroupForTimeline?.let { group ->
+        ModalBottomSheet(
+            onDismissRequest = { selectedGroupForTimeline = null },
+            containerColor = DpColors.SurfaceCard
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = group.senderName,
+                            color = DpColors.TextPrimary,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "${group.history.size} saved versions • Tap any to enhance or compare",
+                            color = DpColors.TextMuted,
+                            fontSize = 12.sp
+                        )
+                    }
+                    IconButton(onClick = { viewModel.toggleWatchlist(group.senderName) }) {
+                        Icon(
+                            imageVector = Icons.Rounded.Star,
+                            contentDescription = "Watchlist",
+                            tint = if (group.isWatchlisted) DpColors.WhatsAppGreen else DpColors.TextMuted
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(2),
+                    contentPadding = PaddingValues(bottom = 28.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.height(420.dp)
+                ) {
+                    items(group.history, key = { it.id }) { version ->
+                        DpGridCard(
+                            item = version,
+                            onClick = {
+                                selectedGroupForTimeline = null
+                                selectedDpForEnhance = version
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     if (showSettingsSheet) {
+        var tokenInput by remember(companionToken) { mutableStateOf(companionToken) }
         ModalBottomSheet(
             onDismissRequest = { showSettingsSheet = false },
             containerColor = DpColors.SurfaceCard
@@ -329,31 +451,87 @@ fun DpSaverRootScreen(viewModel: MainViewModel = viewModel()) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 12.dp)
             ) {
                 Text(
-                    text = "Capture Sources",
+                    text = "Capture Sources & Power Tools",
                     color = DpColors.TextPrimary,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "NotificationListener runs locally. Full-Res tab connects to your Baileys Companion Bridge.",
+                    text = "Offline NotificationListener with SHA-256 + dHash dedupe & silhouette filter.",
                     color = DpColors.TextMuted,
                     fontSize = 12.sp
                 )
-                Spacer(modifier = Modifier.height(16.dp))
-                SourceToggleRow(
-                    title = "WhatsApp (com.whatsapp)",
-                    checked = captureWa,
-                    onCheckedChange = viewModel::setCaptureWhatsApp
-                )
+                Spacer(modifier = Modifier.height(14.dp))
+                SourceToggleRow("WhatsApp (com.whatsapp)", captureWa, viewModel::setCaptureWhatsApp)
                 Spacer(modifier = Modifier.height(8.dp))
-                SourceToggleRow(
-                    title = "WhatsApp Business (com.whatsapp.w4b)",
-                    checked = captureW4b,
-                    onCheckedChange = viewModel::setCaptureWhatsAppBusiness
-                )
+                SourceToggleRow("WhatsApp Business (com.whatsapp.w4b)", captureW4b, viewModel::setCaptureWhatsAppBusiness)
+                Spacer(modifier = Modifier.height(8.dp))
+                SourceToggleRow("Telegram", captureTg, viewModel::setCaptureTelegram)
+                Spacer(modifier = Modifier.height(8.dp))
+                SourceToggleRow("Instagram", captureIg, viewModel::setCaptureInstagram)
+                Spacer(modifier = Modifier.height(8.dp))
+                SourceToggleRow("Signal", captureSg, viewModel::setCaptureSignal)
+                Spacer(modifier = Modifier.height(12.dp))
+                SourceToggleRow("Auto-Upgrade WA DPs via Bridge", autoUpgradeBridge, viewModel::setAutoUpgradeViaBridge)
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = tokenInput,
+                        onValueChange = { tokenInput = it },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        label = { Text("Bridge Token (optional)", fontSize = 11.sp) },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = DpColors.WhatsAppGreen,
+                            unfocusedBorderColor = DpColors.BorderSubtle,
+                            focusedTextColor = DpColors.TextPrimary,
+                            unfocusedTextColor = DpColors.TextPrimary
+                        )
+                    )
+                    Button(
+                        onClick = { viewModel.setCompanionToken(tokenInput) },
+                        colors = ButtonDefaults.buttonColors(containerColor = DpColors.SurfaceElevated),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Save", color = DpColors.TextPrimary, fontSize = 12.sp)
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = { viewModel.rebindListener() },
+                        colors = ButtonDefaults.buttonColors(containerColor = DpColors.SurfaceElevated),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Rebind Listener", color = DpColors.TextPrimary, fontSize = 12.sp)
+                    }
+                    Button(
+                        onClick = {
+                            try {
+                                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            } catch (_: Exception) {
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = DpColors.SurfaceElevated),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Battery Settings", color = DpColors.AccentCyan, fontSize = 12.sp)
+                    }
+                }
                 Spacer(modifier = Modifier.height(24.dp))
             }
         }
@@ -370,7 +548,8 @@ private fun FullResCompanionTab(
     onRefresh: () -> Unit,
     onUpdateUrl: (String) -> Unit,
     onRequestPair: (String) -> Unit,
-    onFetchDp: (String, String?) -> Unit
+    onFetchDp: (String, String?) -> Unit,
+    onSyncChanges: () -> Unit
 ) {
     var urlInput by remember(bridgeUrl) { mutableStateOf(bridgeUrl) }
     var phoneInput by remember { mutableStateOf("") }
@@ -406,13 +585,24 @@ private fun FullResCompanionTab(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = if (status.connected) "${status.contactsCount} contacts synced" else "Run companion-bridge in Termux",
+                        text = if (status.connected) "${status.contactsCount} contacts/groups • ${status.recentChangesCount} recent changes" else "Run companion-bridge in Termux",
                         color = DpColors.TextMuted,
                         fontSize = 11.sp
                     )
                 }
-                IconButton(onClick = onRefresh) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = DpColors.TextPrimary)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (status.connected) {
+                        IconButton(onClick = onSyncChanges, enabled = !isFetching) {
+                            Icon(
+                                Icons.Rounded.Sync,
+                                contentDescription = "Sync DP Changes",
+                                tint = if (status.recentChangesCount > 0) DpColors.WhatsAppGreen else DpColors.AccentCyan
+                            )
+                        }
+                    }
+                    IconButton(onClick = onRefresh) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = DpColors.TextPrimary)
+                    }
                 }
             }
 
@@ -679,6 +869,8 @@ private fun TabSwitcher(selected: MainTab, onSelect: (MainTab) -> Unit) {
 @Composable
 private fun DpGridCard(
     item: SavedDpItem,
+    versionCount: Int = 1,
+    isWatchlisted: Boolean = false,
     onClick: () -> Unit
 ) {
     val dateLabel = remember(item.dateAddedSec) {
@@ -727,6 +919,51 @@ private fun DpGridCard(
                     fontSize = 11.sp,
                     maxLines = 1
                 )
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (isWatchlisted) {
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(Color(0xB30D0F12))
+                        .padding(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Star,
+                        contentDescription = "VIP",
+                        tint = DpColors.WhatsAppGreen,
+                        modifier = Modifier.size(12.dp)
+                    )
+                }
+            }
+            if (item.isFullRes) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color(0xCC071A0E))
+                        .border(1.dp, DpColors.WhatsAppGreen.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                ) {
+                    Text("HD", color = DpColors.WhatsAppGreen, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+            if (versionCount > 1) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color(0xCC0D0F12))
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                ) {
+                    Text("${versionCount}×", color = DpColors.AccentCyan, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                }
             }
         }
 
@@ -784,7 +1021,8 @@ private fun StatusSaverTab(
     items: List<StatusMediaItem>,
     onPickFolder: () -> Unit,
     onRefresh: () -> Unit,
-    onSave: (StatusMediaItem) -> Unit
+    onSave: (StatusMediaItem) -> Unit,
+    onSaveAll: () -> Unit
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
@@ -807,6 +1045,18 @@ private fun StatusSaverTab(
                 )
             }
             if (treeUri != null) {
+                val unsavedCount = items.count { !it.isSaved }
+                if (unsavedCount > 0) {
+                    Button(
+                        onClick = onSaveAll,
+                        colors = ButtonDefaults.buttonColors(containerColor = DpColors.WhatsAppGreen),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Rounded.DoneAll, contentDescription = null, tint = Color(0xFF071A0E), modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("All ($unsavedCount)", color = Color(0xFF071A0E), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
                 IconButton(onClick = onRefresh) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = DpColors.TextPrimary)
                 }
@@ -871,14 +1121,24 @@ private fun StatusSaverTab(
                                 .align(Alignment.BottomEnd)
                                 .padding(8.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(DpColors.WhatsAppGreen)
-                                .clickable { onSave(status) }
+                                .background(if (status.isSaved) DpColors.SurfaceElevated else DpColors.WhatsAppGreen)
+                                .clickable { if (!status.isSaved) onSave(status) }
                                 .padding(horizontal = 10.dp, vertical = 6.dp)
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Rounded.Download, contentDescription = "Save", tint = Color(0xFF071A0E), modifier = Modifier.size(15.dp))
+                                Icon(
+                                    imageVector = if (status.isSaved) Icons.Rounded.CheckCircle else Icons.Rounded.Download,
+                                    contentDescription = if (status.isSaved) "Saved" else "Save",
+                                    tint = if (status.isSaved) DpColors.WhatsAppGreen else Color(0xFF071A0E),
+                                    modifier = Modifier.size(15.dp)
+                                )
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("Save", color = Color(0xFF071A0E), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    text = if (status.isSaved) "Saved" else "Save",
+                                    color = if (status.isSaved) DpColors.TextPrimary else Color(0xFF071A0E),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         }
                     }

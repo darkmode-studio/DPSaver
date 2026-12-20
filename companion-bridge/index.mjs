@@ -14,12 +14,16 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const AUTH_DIR = path.join(__dirname, 'auth_info');
 const CONTACTS_FILE = path.join(__dirname, 'contacts_cache.json');
 const PORT = Number(process.env.PORT || 3847);
+const HOST = process.env.HOST || '127.0.0.1';
+const AUTH_TOKEN = (process.env.BRIDGE_TOKEN || '').trim();
 
 let sock = null;
 let isConnected = false;
 let currentQr = null;
 let lastPairingCode = null;
 let contactsMap = new Map();
+const recentChanges = [];
+const MAX_CHANGES = 100;
 
 function loadContactsCache() {
   try {
@@ -47,6 +51,25 @@ function upsertContact(jid, name) {
   contactsMap.set(jid, { jid, name: cleanName || phone || jid, phone });
 }
 
+function recordDpChange(jid) {
+  if (!jid || (!jid.endsWith('@s.whatsapp.net') && !jid.endsWith('@g.us'))) return;
+  const info = contactsMap.get(jid);
+  const name = info?.name || jid.split('@')[0];
+  recentChanges.unshift({ jid, name, timestampMs: Date.now() });
+  if (recentChanges.length > MAX_CHANGES) recentChanges.length = MAX_CHANGES;
+}
+
+async function syncGroups() {
+  if (!sock || !isConnected) return;
+  try {
+    const groups = await sock.groupFetchAllParticipating();
+    for (const [jid, meta] of Object.entries(groups || {})) {
+      upsertContact(jid, meta?.subject || jid);
+    }
+    saveContactsCache();
+  } catch {}
+}
+
 async function startSocket() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   const { version } = await fetchLatestBaileysVersion();
@@ -56,7 +79,7 @@ async function startSocket() {
     auth: state,
     logger: pino({ level: 'silent' }),
     printQRInTerminal: false,
-    browser: ['DPSaver', 'Chrome', '1.0.0'],
+    browser: ['DPSaver', 'Chrome', '2.0.0'],
     syncFullHistory: false
   });
 
@@ -74,6 +97,7 @@ async function startSocket() {
       currentQr = null;
       lastPairingCode = null;
       console.log('Connected to WhatsApp as', sock.user?.id || 'Companion');
+      syncGroups();
     } else if (connection === 'close') {
       isConnected = false;
       const statusCode = lastDisconnect?.error?.output?.statusCode;
@@ -95,6 +119,19 @@ async function startSocket() {
   sock.ev.on('contacts.update', (updates) => {
     for (const c of updates) {
       upsertContact(c.id, c.name || c.notify || c.verifiedName);
+      if (c.imgUrl) {
+        recordDpChange(c.id);
+      }
+    }
+    saveContactsCache();
+  });
+
+  sock.ev.on('groups.update', (updates) => {
+    for (const g of updates) {
+      if (g.id) {
+        upsertContact(g.id, g.subject);
+        recordDpChange(g.id);
+      }
     }
     saveContactsCache();
   });
@@ -131,6 +168,14 @@ function resolveJid({ jid, phone, query }) {
   return null;
 }
 
+function isAuthorized(req, url) {
+  if (!AUTH_TOKEN) return true;
+  const header = req.headers['authorization'] || '';
+  if (header === `Bearer ${AUTH_TOKEN}`) return true;
+  if (url.searchParams.get('token') === AUTH_TOKEN) return true;
+  return false;
+}
+
 function sendJson(res, status, data) {
   res.writeHead(status, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(data));
@@ -146,8 +191,16 @@ function readBody(req) {
   });
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
+
+  if (!isAuthorized(req, url)) {
+    return sendJson(res, 401, { error: 'Unauthorized: invalid or missing bridge token' });
+  }
 
   if (req.method === 'GET' && url.pathname === '/status') {
     return sendJson(res, 200, {
@@ -155,7 +208,9 @@ const server = http.createServer(async (req, res) => {
       user: sock?.user?.id || null,
       contactsCount: contactsMap.size,
       pairingCode: lastPairingCode,
-      hasQr: Boolean(currentQr)
+      hasQr: Boolean(currentQr),
+      recentChangesCount: recentChanges.length,
+      authProtected: Boolean(AUTH_TOKEN)
     });
   }
 
@@ -190,8 +245,62 @@ const server = http.createServer(async (req, res) => {
     const q = (url.searchParams.get('q') || '').trim().toLowerCase();
     const list = Array.from(contactsMap.values())
       .filter((c) => !q || (c.name || '').toLowerCase().includes(q) || (c.phone || '').includes(q))
-      .slice(0, 200);
+      .slice(0, 300);
     return sendJson(res, 200, { contacts: list });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/changes') {
+    const since = Number(url.searchParams.get('since') || 0);
+    const filtered = recentChanges.filter((c) => c.timestampMs > since);
+    return sendJson(res, 200, { changes: filtered });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/about') {
+    if (!sock || !isConnected) {
+      return sendJson(res, 503, { error: 'WhatsApp Companion not connected yet' });
+    }
+    const targetJid = resolveJid({
+      jid: url.searchParams.get('jid'),
+      phone: url.searchParams.get('phone'),
+      query: url.searchParams.get('query') || url.searchParams.get('name')
+    });
+    if (!targetJid) return sendJson(res, 404, { error: 'Contact not found' });
+    try {
+      const status = await sock.fetchStatus(targetJid);
+      return sendJson(res, 200, {
+        jid: targetJid,
+        name: contactsMap.get(targetJid)?.name || targetJid.split('@')[0],
+        about: status?.status || '',
+        setAt: status?.setAt || null
+      });
+    } catch (err) {
+      return sendJson(res, 404, { error: err?.message || 'About info unavailable' });
+    }
+  }
+
+  if (req.method === 'POST' && url.pathname === '/sync-batch') {
+    if (!sock || !isConnected) {
+      return sendJson(res, 503, { error: 'WhatsApp Companion not connected yet' });
+    }
+    const body = await readBody(req);
+    const limit = Math.min(Math.max(Number(body.limit || 15), 1), 30);
+    const jids = Array.isArray(body.jids) && body.jids.length > 0
+      ? body.jids.slice(0, limit)
+      : Array.from(contactsMap.keys()).slice(0, limit);
+
+    const results = [];
+    for (let i = 0; i < jids.length; i++) {
+      const jid = jids[i];
+      const name = contactsMap.get(jid)?.name || jid.split('@')[0];
+      try {
+        const ppUrl = await sock.profilePictureUrl(jid, 'image');
+        results.push({ jid, name, hasDp: Boolean(ppUrl), url: ppUrl || null });
+      } catch {
+        results.push({ jid, name, hasDp: false, url: null });
+      }
+      if (i < jids.length - 1) await sleep(1200);
+    }
+    return sendJson(res, 200, { results });
   }
 
   if (req.method === 'GET' && url.pathname === '/dp') {
@@ -239,6 +348,6 @@ const server = http.createServer(async (req, res) => {
 
 loadContactsCache();
 startSocket();
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`DPSaver Companion Bridge listening on http://127.0.0.1:${PORT}`);
+server.listen(PORT, HOST, () => {
+  console.log(`DPSaver Companion Bridge v2.0 listening on http://${HOST}:${PORT} (auth: ${AUTH_TOKEN ? 'enabled' : 'none'})`);
 });
