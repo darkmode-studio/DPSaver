@@ -11,6 +11,7 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
+import com.darkmodestudio.dpsaver.model.BridgeStatusItem
 import com.darkmodestudio.dpsaver.model.SavedDpItem
 import com.darkmodestudio.dpsaver.model.StatusMediaItem
 import kotlinx.coroutines.Dispatchers
@@ -323,7 +324,7 @@ object DpMediaRepository {
         }
     }
 
-    private fun loadSavedStatusNames(context: Context): Set<String> {
+    fun loadSavedStatusNames(context: Context): Set<String> {
         val names = mutableSetOf<String>()
         val collections = listOf(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
@@ -462,6 +463,54 @@ object DpMediaRepository {
                     FileOutputStream(outFile).use { output ->
                         input.copyTo(output)
                     }
+                }
+                MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), arrayOf(mime), null)
+                Uri.fromFile(outFile)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun saveBridgeStatusBytes(
+        context: Context,
+        item: BridgeStatusItem,
+        bytes: ByteArray
+    ): Uri? = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        val isVideo = item.isVideo
+        val mime = item.mimeType.ifBlank { if (isVideo) "video/mp4" else "image/jpeg" }
+        val collection = if (isVideo) {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        } else {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        }
+        val relBase = if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
+        val fileName = "Status_${item.fileName.ifBlank { "${sanitizeSenderName(item.senderName)}_${item.id}.${if (isVideo) "mp4" else "jpg"}" }}"
+
+        return@withContext try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "$relBase/$STATUS_FOLDER_NAME")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val destUri = resolver.insert(collection, values) ?: return@withContext null
+                resolver.openOutputStream(destUri)?.use { output ->
+                    output.write(bytes)
+                }
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(destUri, values, null, null)
+                destUri
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = File(Environment.getExternalStoragePublicDirectory(relBase), STATUS_FOLDER_NAME)
+                if (!dir.exists()) dir.mkdirs()
+                val outFile = File(dir, fileName)
+                FileOutputStream(outFile).use { output ->
+                    output.write(bytes)
                 }
                 MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), arrayOf(mime), null)
                 Uri.fromFile(outFile)

@@ -15,6 +15,7 @@ import androidx.lifecycle.viewModelScope
 import com.darkmodestudio.dpsaver.data.CompanionClient
 import com.darkmodestudio.dpsaver.data.DpMediaRepository
 import com.darkmodestudio.dpsaver.data.DpPreferences
+import com.darkmodestudio.dpsaver.model.BridgeStatusItem
 import com.darkmodestudio.dpsaver.model.CompanionContact
 import com.darkmodestudio.dpsaver.model.CompanionStatus
 import com.darkmodestudio.dpsaver.model.ContactDpGroup
@@ -113,6 +114,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _statusItems = MutableStateFlow<List<StatusMediaItem>>(emptyList())
     val statusItems: StateFlow<List<StatusMediaItem>> = _statusItems.asStateFlow()
 
+    private val _bridgeStatuses = MutableStateFlow<List<BridgeStatusItem>>(emptyList())
+    val bridgeStatuses: StateFlow<List<BridgeStatusItem>> = _bridgeStatuses.asStateFlow()
+
     private val _companionUrl = MutableStateFlow(prefs.companionBridgeUrl)
     val companionUrl: StateFlow<String> = _companionUrl.asStateFlow()
 
@@ -159,11 +163,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshDps()
         refreshStatuses()
         refreshCompanion()
+        refreshBridgeStatuses()
     }
 
     fun refreshDps() {
         viewModelScope.launch {
             _allDps.value = DpMediaRepository.loadSavedDps(context)
+        }
+    }
+
+    fun refreshBridgeStatuses() {
+        viewModelScope.launch {
+            val savedNames = withContext(Dispatchers.IO) {
+                DpMediaRepository.loadSavedStatusNames(context)
+            }
+            val list = CompanionClient.fetchStatuses(_companionUrl.value, _companionToken.value)
+            _bridgeStatuses.value = list.map { it.copy(isSaved = it.fileName in savedNames) }
+        }
+    }
+
+    fun saveBridgeStatus(item: BridgeStatusItem) {
+        viewModelScope.launch {
+            val res = CompanionClient.downloadStatusMedia(_companionUrl.value, item.id, _companionToken.value)
+            res.onSuccess { bytes ->
+                val uri = DpMediaRepository.saveBridgeStatusBytes(context, item, bytes)
+                _message.value = if (uri != null) {
+                    "Saved ${item.senderName}'s ${item.type} status"
+                } else {
+                    "Failed to save status"
+                }
+                refreshBridgeStatuses()
+            }.onFailure { err ->
+                _message.value = err.message ?: "Failed to download status"
+            }
+        }
+    }
+
+    fun saveAllBridgeStatuses() {
+        viewModelScope.launch {
+            val unsaved = _bridgeStatuses.value.filter { !it.isSaved }
+            if (unsaved.isEmpty()) {
+                _message.value = "All bridge statuses are already saved"
+                return@launch
+            }
+            var count = 0
+            for (item in unsaved) {
+                val res = CompanionClient.downloadStatusMedia(_companionUrl.value, item.id, _companionToken.value)
+                val bytes = res.getOrNull() ?: continue
+                if (DpMediaRepository.saveBridgeStatusBytes(context, item, bytes) != null) count++
+            }
+            refreshBridgeStatuses()
+            _message.value = "Saved $count new bridge status(es) to gallery"
         }
     }
 
@@ -278,6 +328,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setTab(tab: MainTab) {
         _selectedTab.value = tab
         if (tab == MainTab.FullRes) refreshCompanion()
+        if (tab == MainTab.Statuses) refreshBridgeStatuses()
     }
 
     fun setSearchQuery(query: String) {

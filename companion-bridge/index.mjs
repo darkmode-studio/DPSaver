@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import makeWASocket, {
   DisconnectReason,
+  downloadMediaMessage,
   fetchLatestBaileysVersion,
   useMultiFileAuthState
 } from '@whiskeysockets/baileys';
@@ -13,17 +14,25 @@ import qrcode from 'qrcode-terminal';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const AUTH_DIR = path.join(__dirname, 'auth_info');
 const CONTACTS_FILE = path.join(__dirname, 'contacts_cache.json');
+const STATUSES_DIR = path.join(__dirname, 'statuses_cache');
+const STATUSES_INDEX_FILE = path.join(__dirname, 'statuses_index.json');
 const PORT = Number(process.env.PORT || 3847);
 const HOST = process.env.HOST || '127.0.0.1';
 const AUTH_TOKEN = (process.env.BRIDGE_TOKEN || '').trim();
+const logger = pino({ level: 'silent' });
+
+fs.mkdirSync(STATUSES_DIR, { recursive: true });
 
 let sock = null;
 let isConnected = false;
 let currentQr = null;
 let lastPairingCode = null;
 let contactsMap = new Map();
+let statusesMap = new Map();
 const recentChanges = [];
 const MAX_CHANGES = 100;
+const MAX_STATUSES = 120;
+const STATUS_TTL_MS = 48 * 60 * 60 * 1000;
 
 function loadContactsCache() {
   try {
@@ -43,6 +52,50 @@ function saveContactsCache() {
   } catch {}
 }
 
+function loadStatusesCache() {
+  try {
+    if (fs.existsSync(STATUSES_INDEX_FILE)) {
+      const list = JSON.parse(fs.readFileSync(STATUSES_INDEX_FILE, 'utf8'));
+      for (const item of list) {
+        if (item?.id && item?.fileName && fs.existsSync(path.join(STATUSES_DIR, item.fileName))) {
+          statusesMap.set(item.id, item);
+        }
+      }
+      pruneOldStatuses();
+    }
+  } catch {}
+}
+
+function saveStatusesCache() {
+  try {
+    const list = Array.from(statusesMap.values())
+      .sort((a, b) => (b.timestampMs || 0) - (a.timestampMs || 0));
+    fs.writeFileSync(STATUSES_INDEX_FILE, JSON.stringify(list, null, 2));
+  } catch {}
+}
+
+function pruneOldStatuses() {
+  const cutoff = Date.now() - STATUS_TTL_MS;
+  const sorted = Array.from(statusesMap.values())
+    .sort((a, b) => (b.timestampMs || 0) - (a.timestampMs || 0));
+  sorted.forEach((item, idx) => {
+    if ((item.timestampMs || 0) < cutoff || idx >= MAX_STATUSES) {
+      statusesMap.delete(item.id);
+      try {
+        const fp = path.join(STATUSES_DIR, item.fileName);
+        if (fs.existsSync(fp)) fs.unlinkSync(fp);
+      } catch {}
+    }
+  });
+}
+
+function sanitizePart(raw) {
+  return String(raw || 'contact')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .replace(/_+/g, '_')
+    .slice(0, 32) || 'contact';
+}
+
 function upsertContact(jid, name) {
   if (!jid || (!jid.endsWith('@s.whatsapp.net') && !jid.endsWith('@g.us'))) return;
   const existing = contactsMap.get(jid) || {};
@@ -57,6 +110,79 @@ function recordDpChange(jid) {
   const name = info?.name || jid.split('@')[0];
   recentChanges.unshift({ jid, name, timestampMs: Date.now() });
   if (recentChanges.length > MAX_CHANGES) recentChanges.length = MAX_CHANGES;
+}
+
+async function captureStatusMessage(msg) {
+  try {
+    const id = msg?.key?.id;
+    if (!id || statusesMap.has(id)) return;
+    const inner =
+      msg.message?.ephemeralMessage?.message ||
+      msg.message?.viewOnceMessage?.message ||
+      msg.message?.viewOnceMessageV2?.message ||
+      msg.message;
+    if (!inner) return;
+
+    let type = null;
+    let mediaObj = null;
+    let ext = 'jpg';
+    let defaultMime = 'image/jpeg';
+
+    if (inner.imageMessage) {
+      type = 'image';
+      mediaObj = inner.imageMessage;
+      ext = (mediaObj.mimetype || '').includes('png') ? 'png' : 'jpg';
+      defaultMime = 'image/jpeg';
+    } else if (inner.videoMessage) {
+      type = 'video';
+      mediaObj = inner.videoMessage;
+      ext = 'mp4';
+      defaultMime = 'video/mp4';
+    } else {
+      return;
+    }
+
+    const senderJid = msg.key?.participant || msg.participant || '';
+    if (senderJid && msg.pushName) {
+      upsertContact(senderJid, msg.pushName);
+    }
+    const senderName =
+      contactsMap.get(senderJid)?.name ||
+      msg.pushName ||
+      (senderJid ? senderJid.split('@')[0] : 'WhatsApp');
+
+    const buffer = await downloadMediaMessage(
+      msg,
+      'buffer',
+      {},
+      { logger, reuploadRequest: sock.updateMediaMessage }
+    );
+    if (!buffer || buffer.length < 256) return;
+
+    const tsSec = Number(msg.messageTimestamp || Math.floor(Date.now() / 1000));
+    const tsMs = tsSec > 1e12 ? tsSec : tsSec * 1000;
+    const safeId = sanitizePart(id);
+    const safeSender = sanitizePart(senderName);
+    const fileName = `${safeSender}_${safeId}.${ext}`;
+    fs.writeFileSync(path.join(STATUSES_DIR, fileName), buffer);
+
+    statusesMap.set(id, {
+      id,
+      senderJid,
+      senderName,
+      type,
+      caption: String(mediaObj.caption || '').trim(),
+      mimeType: mediaObj.mimetype || defaultMime,
+      fileName,
+      timestampMs: tsMs,
+      sizeBytes: buffer.length
+    });
+    pruneOldStatuses();
+    saveStatusesCache();
+    console.log(`Captured ${type} status from ${senderName} (${Math.round(buffer.length / 1024)} KB)`);
+  } catch (err) {
+    // Ignore expired/undecryptable status frames quietly
+  }
 }
 
 async function syncGroups() {
@@ -77,9 +203,9 @@ async function startSocket() {
   sock = makeWASocket({
     version,
     auth: state,
-    logger: pino({ level: 'silent' }),
+    logger,
     printQRInTerminal: false,
-    browser: ['DPSaver', 'Chrome', '2.0.0'],
+    browser: ['DPSaver', 'Chrome', '2.1.0'],
     syncFullHistory: false
   });
 
@@ -139,6 +265,10 @@ async function startSocket() {
   sock.ev.on('messages.upsert', ({ messages }) => {
     for (const m of messages || []) {
       const jid = m.key?.remoteJid;
+      if (jid === 'status@broadcast') {
+        captureStatusMessage(m);
+        continue;
+      }
       if (jid && m.pushName) {
         upsertContact(jid, m.pushName);
       }
@@ -203,6 +333,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && url.pathname === '/status') {
+    pruneOldStatuses();
     return sendJson(res, 200, {
       connected: isConnected,
       user: sock?.user?.id || null,
@@ -210,8 +341,34 @@ const server = http.createServer(async (req, res) => {
       pairingCode: lastPairingCode,
       hasQr: Boolean(currentQr),
       recentChangesCount: recentChanges.length,
+      statusesCount: statusesMap.size,
       authProtected: Boolean(AUTH_TOKEN)
     });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/statuses') {
+    pruneOldStatuses();
+    const list = Array.from(statusesMap.values())
+      .sort((a, b) => (b.timestampMs || 0) - (a.timestampMs || 0));
+    return sendJson(res, 200, { statuses: list });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/status-media') {
+    const id = url.searchParams.get('id') || '';
+    const item = statusesMap.get(id);
+    if (!item) return sendJson(res, 404, { error: 'Status not found' });
+    const filePath = path.join(STATUSES_DIR, item.fileName);
+    if (!fs.existsSync(filePath)) {
+      statusesMap.delete(id);
+      return sendJson(res, 404, { error: 'Status file expired' });
+    }
+    res.writeHead(200, {
+      'Content-Type': item.mimeType || (item.type === 'video' ? 'video/mp4' : 'image/jpeg'),
+      'X-Status-Name': encodeURIComponent(item.fileName),
+      'X-Status-Sender': encodeURIComponent(item.senderName),
+      'X-Status-Type': item.type
+    });
+    return fs.createReadStream(filePath).pipe(res);
   }
 
   if (req.method === 'POST' && url.pathname === '/pair') {
@@ -347,7 +504,8 @@ const server = http.createServer(async (req, res) => {
 });
 
 loadContactsCache();
+loadStatusesCache();
 startSocket();
 server.listen(PORT, HOST, () => {
-  console.log(`DPSaver Companion Bridge v2.0 listening on http://${HOST}:${PORT} (auth: ${AUTH_TOKEN ? 'enabled' : 'none'})`);
+  console.log(`DPSaver Companion Bridge v2.1 listening on http://${HOST}:${PORT} (auth: ${AUTH_TOKEN ? 'enabled' : 'none'}, statuses: ${statusesMap.size})`);
 });

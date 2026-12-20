@@ -91,6 +91,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
+import com.darkmodestudio.dpsaver.model.BridgeStatusItem
 import com.darkmodestudio.dpsaver.model.CompanionContact
 import com.darkmodestudio.dpsaver.model.CompanionStatus
 import com.darkmodestudio.dpsaver.model.SavedDpItem
@@ -132,6 +133,7 @@ fun DpSaverRootScreen(viewModel: MainViewModel = viewModel()) {
     val companionToken by viewModel.companionToken.collectAsState()
     val statusTreeUri by viewModel.statusTreeUri.collectAsState()
     val statusItems by viewModel.statusItems.collectAsState()
+    val bridgeStatuses by viewModel.bridgeStatuses.collectAsState()
     val companionUrl by viewModel.companionUrl.collectAsState()
     val companionStatus by viewModel.companionStatus.collectAsState()
     val companionContacts by viewModel.companionContacts.collectAsState()
@@ -361,6 +363,8 @@ fun DpSaverRootScreen(viewModel: MainViewModel = viewModel()) {
                     StatusSaverTab(
                         treeUri = statusTreeUri,
                         items = statusItems,
+                        bridgeItems = bridgeStatuses,
+                        bridgeConnected = companionStatus.connected,
                         onPickFolder = {
                             val initial = Uri.parse(
                                 "content://com.android.externalstorage.documents/document/primary%3AAndroid%2Fmedia%2Fcom.whatsapp%2FWhatsApp%2FMedia%2F.Statuses"
@@ -369,7 +373,10 @@ fun DpSaverRootScreen(viewModel: MainViewModel = viewModel()) {
                         },
                         onRefresh = viewModel::refreshStatuses,
                         onSave = viewModel::saveStatusItem,
-                        onSaveAll = viewModel::saveAllUnsavedStatuses
+                        onSaveAll = viewModel::saveAllUnsavedStatuses,
+                        onRefreshBridge = viewModel::refreshBridgeStatuses,
+                        onSaveBridge = viewModel::saveBridgeStatus,
+                        onSaveAllBridge = viewModel::saveAllBridgeStatuses
                     )
                 }
             }
@@ -1019,12 +1026,175 @@ private fun EmptyDpState(isListenerEnabled: Boolean) {
 private fun StatusSaverTab(
     treeUri: Uri?,
     items: List<StatusMediaItem>,
+    bridgeItems: List<BridgeStatusItem>,
+    bridgeConnected: Boolean,
     onPickFolder: () -> Unit,
     onRefresh: () -> Unit,
     onSave: (StatusMediaItem) -> Unit,
-    onSaveAll: () -> Unit
+    onSaveAll: () -> Unit,
+    onRefreshBridge: () -> Unit,
+    onSaveBridge: (BridgeStatusItem) -> Unit,
+    onSaveAllBridge: () -> Unit
 ) {
+    var useLiveBridge by remember { mutableStateOf(false) }
+
     Column(modifier = Modifier.fillMaxSize()) {
+        // Source Switcher: Folder (SAF) vs Live Bridge (Baileys)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(DpColors.SurfaceCard)
+                .border(1.dp, DpColors.BorderSubtle, RoundedCornerShape(12.dp))
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            listOf(false to "Folder (SAF)", true to "Live Bridge (${bridgeItems.size})").forEach { (isBridge, label) ->
+                val selected = useLiveBridge == isBridge
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(if (selected) DpColors.WhatsAppGreen.copy(alpha = 0.2f) else Color.Transparent)
+                        .clickable {
+                            useLiveBridge = isBridge
+                            if (isBridge) onRefreshBridge()
+                        }
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = label,
+                        color = if (selected) DpColors.WhatsAppGreen else DpColors.TextMuted,
+                        fontSize = 12.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        if (useLiveBridge) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (bridgeConnected) "Auto-captures statuses via Baileys" else "Link Bridge in Full-Res tab",
+                    color = if (bridgeConnected) DpColors.WhatsAppGreen else DpColors.TextMuted,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                val unsavedBridge = bridgeItems.count { !it.isSaved }
+                if (unsavedBridge > 0) {
+                    Button(
+                        onClick = onSaveAllBridge,
+                        colors = ButtonDefaults.buttonColors(containerColor = DpColors.WhatsAppGreen),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Rounded.DoneAll, contentDescription = null, tint = Color(0xFF071A0E), modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("All ($unsavedBridge)", color = Color(0xFF071A0E), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                IconButton(onClick = onRefreshBridge) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "Refresh Bridge Statuses", tint = DpColors.TextPrimary)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            if (bridgeItems.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = if (bridgeConnected) {
+                            "Waiting for incoming statuses...
+No need to view them in WhatsApp."
+                        } else {
+                            "Start companion-bridge in Termux to auto-capture
+image & video statuses directly."
+                        },
+                        color = DpColors.TextMuted,
+                        fontSize = 13.sp
+                    )
+                }
+            } else {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 24.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    items(bridgeItems, key = { it.id }) { status ->
+                        val dateLabel = remember(status.timestampMs) {
+                            SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(status.timestampMs))
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(DpColors.SurfaceCard)
+                                .border(1.dp, DpColors.BorderSubtle, RoundedCornerShape(14.dp))
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = status.senderName,
+                                    color = DpColors.TextPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${if (status.isVideo) "VIDEO" else "IMAGE"} • ${status.sizeBytes / 1024} KB • $dateLabel",
+                                    color = DpColors.AccentCyan,
+                                    fontSize = 11.sp
+                                )
+                                if (status.caption.isNotBlank()) {
+                                    Text(
+                                        text = status.caption,
+                                        color = DpColors.TextMuted,
+                                        fontSize = 12.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (status.isSaved) DpColors.SurfaceElevated else DpColors.WhatsAppGreen)
+                                    .clickable { if (!status.isSaved) onSaveBridge(status) }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = if (status.isSaved) Icons.Rounded.CheckCircle else Icons.Rounded.Download,
+                                        contentDescription = if (status.isSaved) "Saved" else "Save",
+                                        tint = if (status.isSaved) DpColors.WhatsAppGreen else Color(0xFF071A0E),
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (status.isSaved) "Saved" else "Save",
+                                        color = if (status.isSaved) DpColors.TextPrimary else Color(0xFF071A0E),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return@Column
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),

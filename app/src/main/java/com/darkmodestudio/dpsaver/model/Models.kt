@@ -49,6 +49,7 @@ data class CompanionStatus(
     val contactsCount: Int = 0,
     val pairingCode: String? = null,
     val recentChangesCount: Int = 0,
+    val statusesCount: Int = 0,
     val authProtected: Boolean = false
 )
 
@@ -65,3 +66,18 @@ data class EnhanceConfig(
     val contrast: Float = 1.06f,
     val cropShape: CropShape = CropShape.Original
 )
+
+data class BridgeStatusItem(
+    val id: String,
+    val senderJid: String,
+    val senderName: String,
+    val type: String,
+    val caption: String,
+    val mimeType: String,
+    val fileName: String,
+    val timestampMs: Long,
+    val sizeBytes: Long,
+    val isSaved: Boolean = false
+) {
+    val isVideo: Boolean get() = type == "video"
+}
