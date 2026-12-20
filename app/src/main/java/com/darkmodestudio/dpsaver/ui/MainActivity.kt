@@ -1110,11 +1110,9 @@ private fun StatusSaverTab(
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
                         text = if (bridgeConnected) {
-                            "Waiting for incoming statuses...
-No need to view them in WhatsApp."
+                            "Waiting for incoming statuses...\nNo need to view them in WhatsApp."
                         } else {
-                            "Start companion-bridge in Termux to auto-capture
-image & video statuses directly."
+                            "Start companion-bridge in Termux to auto-capture\nimage & video statuses directly."
                         },
                         color = DpColors.TextMuted,
                         fontSize = 13.sp
